@@ -650,6 +650,7 @@ static int e1000e_xdp_queue_one(struct e1000_adapter *adapter,
 	struct e1000_tx_desc *tx_desc;
 	dma_addr_t dma;
 	unsigned int i;
+	u32 len;
 
 	if (unlikely(xdp_frame_has_frags(xdpf)))
 		return -EOPNOTSUPP;
@@ -660,11 +661,24 @@ static int e1000e_xdp_queue_one(struct e1000_adapter *adapter,
 	if (unlikely(e1000_desc_unused(tx_ring) < 1))
 		return -EBUSY;
 
+	len = xdpf->len;
+
+	/* Like the skb path, keep frames above 17 bytes to work around
+	 * the TCTL.PSP hardware erratum; pad in the frame's tailroom. */
+	if (unlikely(len < 17)) {
+		if (unlikely((void *)xdpf->data + 17 >
+			     (void *)xdpf + xdpf->frame_sz -
+			     SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))
+			return -EINVAL;
+		memset(xdpf->data + len, 0, 17 - len);
+		len = 17;
+	}
+
 	i = tx_ring->next_to_use;
 	buffer_info = &tx_ring->buffer_info[i];
 
 	if (dma_map) {
-		dma = dma_map_single(&adapter->pdev->dev, xdpf->data, xdpf->len,
+		dma = dma_map_single(&adapter->pdev->dev, xdpf->data, len,
 				     DMA_TO_DEVICE);
 		if (dma_mapping_error(&adapter->pdev->dev, dma))
 			return -ENOMEM;
@@ -676,28 +690,32 @@ static int e1000e_xdp_queue_one(struct e1000_adapter *adapter,
 		page_offset = (unsigned long)xdpf->data -
 			      (unsigned long)page_address(page);
 		dma = page_pool_get_dma_addr(page) + page_offset;
+		/* The BPF program modified the packet in the CPU cache;
+		 * write it back before the device reads the page. */
+		dma_sync_single_for_device(&adapter->pdev->dev, dma, len,
+					   DMA_BIDIRECTIONAL);
 		buffer_info->dma = 0;
 	}
 
 	buffer_info->mapped_as_page = false;
-	buffer_info->length = xdpf->len;
+	buffer_info->length = len;
 	buffer_info->time_stamp = jiffies;
 	buffer_info->next_to_watch = i;
 	buffer_info->segs = 1;
-	buffer_info->bytecount = xdpf->len;
+	buffer_info->bytecount = len;
 	buffer_info->skb = NULL;
 	buffer_info->xdpf = xdpf;
 
 	tx_desc = E1000_TX_DESC(*tx_ring, i);
 	tx_desc->buffer_addr = cpu_to_le64(dma);
-	tx_desc->lower.data = cpu_to_le32(adapter->txd_cmd | xdpf->len);
+	tx_desc->lower.data = cpu_to_le32(adapter->txd_cmd | len);
 	tx_desc->upper.data = 0;
 
 	i++;
 	if (i == tx_ring->count)
 		i = 0;
 	tx_ring->next_to_use = i;
-	netdev_tx_sent_queue(netdev_get_tx_queue(adapter->netdev, 0), xdpf->len);
+	netdev_tx_sent_queue(netdev_get_tx_queue(adapter->netdev, 0), len);
 
 	return 0;
 }
@@ -743,6 +761,12 @@ static int e1000e_xdp_xmit(struct net_device *dev, int n,
 
 	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK))
 		return -EINVAL;
+
+	/* Redirects arrive from other devices' NAPI with no device-state
+	 * check in the core; the ring is being torn down after that bit
+	 * is set. */
+	if (unlikely(test_bit(__E1000_DOWN, &adapter->state)))
+		return -ENETDOWN;
 
 	__netif_tx_lock_bh(nq);
 	for (i = 0; i < n; i++) {
@@ -1067,12 +1091,52 @@ static bool e1000_clean_rx_irq(struct e1000_ring *rx_ring, int *work_done,
 		cleaned = true;
 		cleaned_count++;
 
-		/* Sync page for CPU access before reading packet data. */
-		page_pool_dma_sync_for_cpu(rx_ring->page_pool, page,
-					   E1000_RX_PAGE_OFFSET,
+		/* Sync page for CPU access before reading packet data.  The
+		 * helper adds the pool's .offset (E1000_RX_PAGE_OFFSET)
+		 * itself; the offset here is relative to the HW write
+		 * window. */
+		page_pool_dma_sync_for_cpu(rx_ring->page_pool, page, 0,
 					   adapter->rx_buffer_len);
 
 		length = le16_to_cpu(rx_desc->wb.upper.length);
+
+		/* Bound the descriptor length before any use; a corrupt
+		 * value would overflow the build_skb/xdp_buff layout. */
+		if (unlikely(length > adapter->rx_buffer_len)) {
+			adapter->netdev->stats.rx_length_errors++;
+			adapter->netdev->stats.rx_errors++;
+			/* recycle page back to pool */
+			buffer_info->page = page;
+			goto next_desc;
+		}
+
+		/* !EOP means multiple descriptors were used to store a single
+		 * packet, if that's the case we need to toss it.  In fact, we
+		 * need to toss every packet with the EOP bit clear and the
+		 * next frame that _does_ have the EOP bit set, as it is by
+		 * definition only a frame fragment.  Must be checked before
+		 * running the XDP program: it would otherwise see each
+		 * fragment as a complete packet.
+		 */
+		if (unlikely(!(staterr & E1000_RXD_STAT_EOP)))
+			adapter->flags2 |= FLAG2_IS_DISCARDING;
+
+		if (adapter->flags2 & FLAG2_IS_DISCARDING) {
+			/* All receives must fit into a single buffer */
+			e_dbg("Receive packet consumed multiple buffers\n");
+			/* recycle page back to pool */
+			buffer_info->page = page;
+			if (staterr & E1000_RXD_STAT_EOP)
+				adapter->flags2 &= ~FLAG2_IS_DISCARDING;
+			goto next_desc;
+		}
+
+		if (unlikely((staterr & E1000_RXDEXT_ERR_FRAME_ERR_MASK) &&
+			     !(netdev->features & NETIF_F_RXALL))) {
+			/* recycle page back to pool */
+			buffer_info->page = page;
+			goto next_desc;
+		}
 
 		if (prog) {
 			struct xdp_buff xdp;
@@ -1109,32 +1173,6 @@ static bool e1000_clean_rx_irq(struct e1000_ring *rx_ring, int *work_done,
 				xdp_return_buff(&xdp);
 				goto next_desc;
 			}
-		}
-
-		/* !EOP means multiple descriptors were used to store a single
-		 * packet, if that's the case we need to toss it.  In fact, we
-		 * need to toss every packet with the EOP bit clear and the
-		 * next frame that _does_ have the EOP bit set, as it is by
-		 * definition only a frame fragment
-		 */
-		if (unlikely(!(staterr & E1000_RXD_STAT_EOP)))
-			adapter->flags2 |= FLAG2_IS_DISCARDING;
-
-		if (adapter->flags2 & FLAG2_IS_DISCARDING) {
-			/* All receives must fit into a single buffer */
-			e_dbg("Receive packet consumed multiple buffers\n");
-			/* recycle page back to pool */
-			buffer_info->page = page;
-			if (staterr & E1000_RXD_STAT_EOP)
-				adapter->flags2 &= ~FLAG2_IS_DISCARDING;
-			goto next_desc;
-		}
-
-		if (unlikely((staterr & E1000_RXDEXT_ERR_FRAME_ERR_MASK) &&
-			     !(netdev->features & NETIF_F_RXALL))) {
-			/* recycle page back to pool */
-			buffer_info->page = page;
-			goto next_desc;
 		}
 
 		/* adjust length to remove Ethernet CRC */
@@ -1725,12 +1763,24 @@ static bool e1000_clean_jumbo_rx_irq(struct e1000_ring *rx_ring, int *work_done,
 
 		cleaned = true;
 		cleaned_count++;
+		/* The helper adds the pool's .offset (E1000_RX_PAGE_OFFSET)
+		 * itself; the offset here is relative to the HW write
+		 * window. */
 		page_pool_dma_sync_for_cpu(rx_ring->page_pool,
-					   buffer_info->page,
-					   E1000_RX_PAGE_OFFSET,
+					   buffer_info->page, 0,
 					   PAGE_SIZE - E1000_RX_PAGE_OFFSET);
 
 		length = le16_to_cpu(rx_desc->wb.upper.length);
+
+		/* Bound the descriptor length before any use; a corrupt
+		 * value would overflow the buffer layout. */
+		if (unlikely(length > PAGE_SIZE - E1000_RX_PAGE_OFFSET -
+			     SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))) {
+			netdev->stats.rx_length_errors++;
+			netdev->stats.rx_errors++;
+			buffer_info->skb = skb;
+			goto next_desc;
+		}
 
 		if (prog) {
 			unsigned int headroom = E1000_RX_PAGE_OFFSET;
@@ -1830,13 +1880,15 @@ static bool e1000_clean_jumbo_rx_irq(struct e1000_ring *rx_ring, int *work_done,
 				/* this is the beginning of a chain */
 				rxtop = skb;
 				skb_fill_page_desc(rxtop, 0, buffer_info->page,
-						   0, length);
+						   E1000_RX_PAGE_OFFSET,
+						   length);
 				skb_mark_for_recycle(rxtop);
 			} else {
 				/* this is the middle of a chain */
 				shinfo = skb_shinfo(rxtop);
 				skb_fill_page_desc(rxtop, shinfo->nr_frags,
-						   buffer_info->page, 0,
+						   buffer_info->page,
+						   E1000_RX_PAGE_OFFSET,
 						   length);
 				/* re-use the skb, only consumed the page */
 				buffer_info->skb = skb;
@@ -1848,7 +1900,8 @@ static bool e1000_clean_jumbo_rx_irq(struct e1000_ring *rx_ring, int *work_done,
 				/* end of the chain */
 				shinfo = skb_shinfo(rxtop);
 				skb_fill_page_desc(rxtop, shinfo->nr_frags,
-						   buffer_info->page, 0,
+						   buffer_info->page,
+						   E1000_RX_PAGE_OFFSET,
 						   length);
 				/* re-use the current skb, we only consumed the
 				 * page
@@ -1864,7 +1917,8 @@ static bool e1000_clean_jumbo_rx_irq(struct e1000_ring *rx_ring, int *work_done,
 				if (length <= copybreak &&
 				    skb_tailroom(skb) >= length) {
 					memcpy(skb_tail_pointer(skb),
-					       page_address(buffer_info->page),
+					       page_address(buffer_info->page) +
+					       E1000_RX_PAGE_OFFSET,
 					       length);
 					/* re-use the page, so don't erase
 					 * buffer_info->page
@@ -1872,7 +1926,8 @@ static bool e1000_clean_jumbo_rx_irq(struct e1000_ring *rx_ring, int *work_done,
 					skb_put(skb, length);
 				} else {
 					skb_fill_page_desc(skb, 0,
-							   buffer_info->page, 0,
+							   buffer_info->page,
+							   E1000_RX_PAGE_OFFSET,
 							   length);
 					e1000_consume_page(buffer_info, skb,
 							   length);
@@ -2638,8 +2693,14 @@ int e1000e_setup_rx_resources(struct e1000_ring *rx_ring)
 		.nid      = NUMA_NO_NODE,
 		.dev      = &adapter->pdev->dev,
 		E1000E_PAGE_POOL_NAPI_INIT(&adapter->napi)
-		.dma_dir  = DMA_FROM_DEVICE,
-		.max_len  = PAGE_SIZE,
+		/* BIDIRECTIONAL: XDP_TX transmits straight from pool
+		 * pages, so device-direction syncs on this mapping must
+		 * be legal. */
+		.dma_dir  = DMA_BIDIRECTIONAL,
+		/* max_len excludes .offset by page_pool convention;
+		 * PAGE_SIZE here made the device-side sync run past the
+		 * end of the page. */
+		.max_len  = PAGE_SIZE - E1000_RX_PAGE_OFFSET,
 		.offset   = E1000_RX_PAGE_OFFSET,
 	};
 	struct e1000_buffer *buffer_info;
@@ -3423,7 +3484,11 @@ static void e1000_setup_rctl(struct e1000_adapter *adapter)
 	 * per packet.
 	 */
 	pages = PAGE_USE_COUNT(adapter->netdev->mtu);
-	if ((pages <= 3) && (PAGE_SIZE <= 16384) && (rctl & E1000_RCTL_LPE))
+	if ((pages <= 3) && (PAGE_SIZE <= 16384) && (rctl & E1000_RCTL_LPE) &&
+	    !rcu_access_pointer(adapter->xdp_prog))
+		/* Packet split bypasses XDP entirely; with a program
+		 * attached, stay on the page_pool cleaners even after an
+		 * MTU change. */
 		adapter->rx_ps_pages = pages;
 	else
 		adapter->rx_ps_pages = 0;
@@ -4642,6 +4707,11 @@ void e1000e_down(struct e1000_adapter *adapter, bool reset)
 	/* flush and sleep below */
 
 	netif_stop_queue(netdev);
+
+	/* Flush ndo_xdp_xmit callers that passed the __E1000_DOWN check
+	 * before it was set; they only hold the tx queue lock. */
+	__netif_tx_lock_bh(netdev_get_tx_queue(netdev, 0));
+	__netif_tx_unlock_bh(netdev_get_tx_queue(netdev, 0));
 
 	/* disable transmits in the hardware */
 	tctl = er32(TCTL);
@@ -7952,6 +8022,10 @@ static int e1000_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	netdev->features |= NETIF_F_HIGHDMA;
 	netdev->vlan_features |= NETIF_F_HIGHDMA;
+
+	OOT_SET_XDP_FEATURES(netdev, NETDEV_XDP_ACT_BASIC |
+				     NETDEV_XDP_ACT_REDIRECT |
+				     NETDEV_XDP_ACT_NDO_XMIT);
 
 	/* MTU range: 68 - max_hw_frame_size */
 	netdev->min_mtu = ETH_MIN_MTU;
