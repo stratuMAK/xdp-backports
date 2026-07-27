@@ -74,7 +74,10 @@
 #define R8169_RX_PAGE_ORDER	get_order(SZ_16K)
 #define R8169_RX_PAGE_SIZE	(PAGE_SIZE << R8169_RX_PAGE_ORDER)
 #define R8169_RX_HEADROOM	XDP_PACKET_HEADROOM
-#define R8169_RX_BUF_SIZE	(R8169_RX_PAGE_SIZE - R8169_RX_HEADROOM)
+/* Clamped to the 14-bit RX descriptor size field (and RxMaxSize register)
+ * for kernels with pages larger than 16K. */
+#define R8169_RX_BUF_SIZE	min_t(u32, R8169_RX_PAGE_SIZE - R8169_RX_HEADROOM, \
+				      SZ_16K - 1)
 #define NUM_TX_DESC	256	/* Number of Tx descriptor registers */
 #define NUM_RX_DESC	256	/* Number of Rx descriptor registers */
 #define R8169_TX_RING_BYTES	(NUM_TX_DESC * sizeof(struct TxDesc))
@@ -4139,8 +4142,13 @@ static void rtl8169_cleanup(struct rtl8169_private *tp)
 
 	rtl_hw_reset(tp);
 
+	/* ndo_xdp_xmit callers only hold the tx queue lock; quiesce them
+	 * while the ring is torn down (netif_running may still be true on
+	 * the reset path). */
+	__netif_tx_lock_bh(netdev_get_tx_queue(tp->dev, 0));
 	rtl8169_tx_clear(tp);
 	rtl8169_init_ring_indexes(tp);
+	__netif_tx_unlock_bh(netdev_get_tx_queue(tp->dev, 0));
 }
 
 static void rtl_reset_work(struct rtl8169_private *tp)
@@ -4151,8 +4159,17 @@ static void rtl_reset_work(struct rtl8169_private *tp)
 
 	rtl8169_cleanup(tp);
 
-	for (i = 0; i < NUM_RX_DESC; i++)
-		rtl8169_mark_to_asic(tp->RxDescArray + i);
+	/* Only re-arm descriptors that own a page; a refill hole has a
+	 * stale buffer address the NIC must not DMA to.  Try to plug the
+	 * holes now, rtl_rx_refill() cannot reach them after the ring
+	 * indexes were reset. */
+	for (i = 0; i < NUM_RX_DESC; i++) {
+		if (tp->Rx_databuff[i])
+			rtl8169_mark_to_asic(tp->RxDescArray + i);
+		else
+			tp->Rx_databuff[i] =
+				rtl8169_alloc_rx_data(tp, tp->RxDescArray + i);
+	}
 
 	napi_enable(&tp->napi);
 	rtl_hw_start(tp);
@@ -4550,7 +4567,7 @@ static void rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 		   int budget)
 {
 	unsigned int dirty_tx, bytes_compl = 0, pkts_compl = 0;
-	struct sk_buff *skb;
+	struct sk_buff *skb = NULL;
 
 	dirty_tx = tp->dirty_tx;
 
@@ -4612,20 +4629,41 @@ static int rtl8169_xdp_queue_one(struct rtl8169_private *tp,
 	unsigned int entry;
 	dma_addr_t dma;
 	u32 opts1;
+	u32 len;
 
 	if (unlikely(rtl_tx_slots_avail(tp) < 1))
 		return -EBUSY;
+
+	len = xdpf->len;
+
+	/* Like the skb path (rtl_quirk_packet_padto), these MACs do not
+	 * auto-pad short frames; pad in the frame's tailroom. */
+	switch (tp->mac_version) {
+	case RTL_GIGA_MAC_VER_34:
+	case RTL_GIGA_MAC_VER_61 ... RTL_GIGA_MAC_VER_LAST:
+		if (len < ETH_ZLEN) {
+			if (unlikely((void *)xdpf->data + ETH_ZLEN >
+				     (void *)xdpf + xdpf->frame_sz -
+				     SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))
+				return -ENOSPC;
+			memset(xdpf->data + len, 0, ETH_ZLEN - len);
+			len = ETH_ZLEN;
+		}
+		break;
+	default:
+		break;
+	}
 
 	entry = tp->cur_tx % NUM_TX_DESC;
 	txd = tp->TxDescArray + entry;
 	tx_info = tp->tx_skb + entry;
 
 	if (dma_map) {
-		dma = dma_map_single(tp_to_dev(tp), xdpf->data, xdpf->len,
+		dma = dma_map_single(tp_to_dev(tp), xdpf->data, len,
 				     DMA_TO_DEVICE);
 		if (dma_mapping_error(tp_to_dev(tp), dma))
 			return -ENOMEM;
-		tx_info->len = xdpf->len | R8169_TX_IS_XDP;
+		tx_info->len = len | R8169_TX_IS_XDP;
 	} else {
 		struct page *page = virt_to_head_page(xdpf->data);
 		unsigned long page_offset;
@@ -4633,9 +4671,9 @@ static int rtl8169_xdp_queue_one(struct rtl8169_private *tp,
 		page_offset = (unsigned long)xdpf->data -
 			      (unsigned long)page_address(page);
 		dma = page_pool_get_dma_addr(page) + page_offset;
-		dma_sync_single_for_device(tp_to_dev(tp), dma, xdpf->len,
+		dma_sync_single_for_device(tp_to_dev(tp), dma, len,
 					   DMA_TO_DEVICE);
-		tx_info->len = xdpf->len | R8169_TX_IS_XDP | R8169_TX_XDP_PP;
+		tx_info->len = len | R8169_TX_IS_XDP | R8169_TX_XDP_PP;
 	}
 
 	tx_info->xdpf = xdpf;
@@ -4643,7 +4681,7 @@ static int rtl8169_xdp_queue_one(struct rtl8169_private *tp,
 	txd->addr = cpu_to_le64(dma);
 	txd->opts2 = 0;
 
-	opts1 = DescOwn | FirstFrag | LastFrag | xdpf->len;
+	opts1 = DescOwn | FirstFrag | LastFrag | len;
 	if (entry == NUM_TX_DESC - 1)
 		opts1 |= RingEnd;
 
@@ -4651,7 +4689,10 @@ static int rtl8169_xdp_queue_one(struct rtl8169_private *tp,
 	dma_wmb();
 	txd->opts1 = cpu_to_le32(opts1);
 
-	tp->cur_tx++;
+	/* rtl_tx() needs to see the descriptor changes before the updated
+	 * tp->cur_tx, like in rtl8169_start_xmit(). */
+	smp_wmb();
+	WRITE_ONCE(tp->cur_tx, tp->cur_tx + 1);
 
 	return 0;
 }
@@ -4685,6 +4726,11 @@ static int rtl8169_xdp_xmit(struct net_device *dev, int n,
 
 	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK))
 		return -EINVAL;
+
+	/* Redirects arrive from other devices' NAPI with no device-state
+	 * check in the core; the rings are gone after close. */
+	if (unlikely(!netif_running(dev) || !netif_carrier_ok(dev)))
+		return -ENETDOWN;
 
 	__netif_tx_lock_bh(nq);
 	for (i = 0; i < n; i++) {
@@ -4763,7 +4809,11 @@ static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp, int budget
 		 */
 		dma_rmb();
 
+		/* A consumed descriptor whose refill failed has no page and
+		 * stale status; wait for rtl_rx_refill() to re-arm it. */
 		page = tp->Rx_databuff[entry];
+		if (unlikely(!page))
+			break;
 		tp->Rx_databuff[entry] = NULL;
 
 		if (unlikely(status & RxRES)) {
@@ -4795,8 +4845,20 @@ static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp, int budget
 			goto recycle_page;
 		}
 
-		page_pool_dma_sync_for_cpu(tp->page_pool, page,
-					   R8169_RX_HEADROOM, pkt_size);
+		/* The descriptor length field allows up to 16383 bytes and
+		 * RxMaxSize does not filter tighter; bound it to what the
+		 * build_skb layout can hold before any use. */
+		if (unlikely(pkt_size > R8169_RX_BUF_SIZE -
+			     SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))) {
+			dev->stats.rx_dropped++;
+			dev->stats.rx_length_errors++;
+			goto recycle_page;
+		}
+
+		/* The helper adds the pool's .offset (R8169_RX_HEADROOM)
+		 * itself; the offset here is relative to the HW write
+		 * window. */
+		page_pool_dma_sync_for_cpu(tp->page_pool, page, 0, pkt_size);
 		prefetch(page_address(page) + R8169_RX_HEADROOM);
 
 		if (prog) {
@@ -5122,8 +5184,14 @@ static int rtl_open(struct net_device *dev)
 			.nid		= dev_to_node(&pdev->dev),
 			.dev		= &pdev->dev,
 			OOT_PAGE_POOL_NAPI_INIT(&tp->napi)
-			.dma_dir	= DMA_FROM_DEVICE,
-			.max_len	= R8169_RX_PAGE_SIZE,
+			/* BIDIRECTIONAL: XDP_TX transmits straight from
+			 * pool pages, so TO_DEVICE syncs on this mapping
+			 * must be legal. */
+			.dma_dir	= DMA_BIDIRECTIONAL,
+			/* max_len excludes .offset by page_pool convention;
+			 * PAGE_SIZE here made the device-side sync run past
+			 * the end of the allocation. */
+			.max_len	= R8169_RX_BUF_SIZE,
 			.offset		= R8169_RX_HEADROOM,
 		};
 
@@ -5149,7 +5217,7 @@ static int rtl_open(struct net_device *dev)
 
 	retval = rtl8169_init_ring(tp);
 	if (retval < 0)
-		goto err_free_rx_1;
+		goto err_unreg_rxq;
 
 	rtl_request_firmware(tp);
 
@@ -5801,6 +5869,10 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	dev->hw_features |= NETIF_F_RXALL;
 	dev->hw_features |= NETIF_F_RXFCS;
+
+	OOT_SET_XDP_FEATURES(dev, NETDEV_XDP_ACT_BASIC |
+				  NETDEV_XDP_ACT_REDIRECT |
+				  NETDEV_XDP_ACT_NDO_XMIT);
 
 	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 
