@@ -2346,9 +2346,12 @@ static unsigned int bcmgenet_desc_rx(struct bcmgenet_rx_ring *ring,
 			break;
 		}
 
-		/* Sync the page for CPU access */
-		page_pool_dma_sync_for_cpu(ring->page_pool, page,
-					   GENET_RX_HEADROOM,
+		/* Sync the page for CPU access.  The helper adds the pool's
+		 * .offset (GENET_RX_HEADROOM) itself, so the offset passed
+		 * here is relative to the HW write window: passing anything
+		 * else leaves the RSB and the start of the frame stale on
+		 * non-coherent platforms. */
+		page_pool_dma_sync_for_cpu(ring->page_pool, page, 0,
 					   priv->rx_buf_len);
 
 		data = page_address(page) + GENET_RX_HEADROOM;
@@ -2368,6 +2371,17 @@ static unsigned int bcmgenet_desc_rx(struct bcmgenet_rx_ring *ring,
 
 		if (unlikely(len > RX_BUF_LENGTH)) {
 			netif_err(priv, rx_status, dev, "oversized packet\n");
+			BCMGENET_STATS64_INC(stats, length_errors);
+			page_pool_put_full_page(ring->page_pool, page, true);
+			goto next;
+		}
+
+		/* A valid packet is never shorter than RSB + pad + minimum
+		 * Ethernet frame; anything below that would underflow the
+		 * RSB strip below. */
+		if (unlikely(len < 66 + ETH_ZLEN +
+			     (priv->crc_fwd_en ? ETH_FCS_LEN : 0))) {
+			netif_err(priv, rx_status, dev, "undersized packet\n");
 			BCMGENET_STATS64_INC(stats, length_errors);
 			page_pool_put_full_page(ring->page_pool, page, true);
 			goto next;

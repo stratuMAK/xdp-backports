@@ -235,9 +235,11 @@ static inline void page_pool_dma_sync_for_cpu(const struct page_pool *pool,
 					      const struct page *page,
 					      u32 offset, u32 dma_sync_size)
 {
+	/* Match the >= 6.7 in-kernel helper, which adds pool->p.offset to
+	 * the caller-supplied offset. */
 	dma_sync_single_range_for_cpu(pool->p.dev,
 				      page_pool_get_dma_addr((struct page *)page),
-				      offset, dma_sync_size,
+				      offset + pool->p.offset, dma_sync_size,
 				      pool->p.dma_dir);
 }
 #endif
