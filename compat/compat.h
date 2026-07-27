@@ -244,6 +244,20 @@ static inline void page_pool_dma_sync_for_cpu(const struct page_pool *pool,
 }
 #endif
 
+/* dev->xdp_features / NETDEV_XDP_ACT_* were introduced in Linux 6.3
+ * (66c0e13ad236).  Native program attach does not depend on them
+ * (ndo_bpf is enough), but since 6.3 devmap refuses XDP_REDIRECT *into*
+ * a device that does not advertise NETDEV_XDP_ACT_NDO_XMIT, AF_XDP
+ * zero-copy binding requires NETDEV_XDP_ACT_XSK_ZEROCOPY, and the flags
+ * are what bpftool/netlink report as the device's XDP capabilities.
+ * No-op on older kernels.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,3,0)
+#define OOT_SET_XDP_FEATURES(dev, feats) ((dev)->xdp_features = (feats))
+#else
+#define OOT_SET_XDP_FEATURES(dev, feats) do { } while (0)
+#endif
+
 /* struct page_pool_params gained 'napi', 'netdev' and 'queue_idx' members in
  * Linux 6.7 (not reliably present in all 6.6 stable/RT builds).
  * Guard these initializers on older kernels where the fields do not exist.

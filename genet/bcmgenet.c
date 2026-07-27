@@ -4278,6 +4278,10 @@ static int bcmgenet_probe(struct platform_device *pdev)
 	dev->hw_features |= dev->features;
 	dev->vlan_features |= dev->features;
 
+	OOT_SET_XDP_FEATURES(dev, NETDEV_XDP_ACT_BASIC |
+				  NETDEV_XDP_ACT_REDIRECT |
+				  NETDEV_XDP_ACT_NDO_XMIT);
+
 	netdev_sw_irq_coalesce_default_on(dev);
 
 	/* Request the WOL interrupt and advertise suspend if available */
