@@ -1875,6 +1875,12 @@ static struct sk_buff *bcmgenet_free_tx_cb(struct device *dev,
 
 		cb->xdpf = NULL;
 		cb->is_xdp = false;
+		if (cb->xdp_map) {
+			cb->xdp_map = false;
+			dma_unmap_single(dev, dma_unmap_addr(cb, dma_addr),
+					 dma_unmap_len(cb, dma_len),
+					 DMA_TO_DEVICE);
+		}
 		dma_unmap_addr_set(cb, dma_addr, 0);
 		if (xdpf)
 			xdp_return_frame_rx_napi(xdpf);
@@ -3790,6 +3796,10 @@ static int bcmgenet_change_carrier(struct net_device *dev, bool new_carrier)
  * XDP support
  * ──────────────────────────────────────────────────────────────────────────── */
 
+/* Transmit an XDP_TX frame on ring 0.  Returns nonzero only if the
+ * xdp_buff was NOT consumed (conversion failure) and the caller still owns
+ * the page; once converted, the frame is either queued or freed here.
+ */
 static int bcmgenet_xdp_xmit_back(struct bcmgenet_priv *priv,
 				   struct xdp_buff *xdp)
 {
@@ -3800,34 +3810,53 @@ static int bcmgenet_xdp_xmit_back(struct bcmgenet_priv *priv,
 	struct page *page;
 	dma_addr_t dma;
 	u32 len_stat;
+	void *tsb;
+	u32 len;
 
 	xdpf = xdp_convert_buff_to_frame(xdp);
 	if (unlikely(!xdpf))
 		return -ENOMEM;
 
+	/* The MAC consumes a 64-byte TSB at the start of every TX buffer
+	 * (TBUF_64B_EN); build one in the frame headroom.  Only
+	 * tx_csum_info is looked at when its LV bit is clear, matching the
+	 * skb path's behavior for non-offloaded packets.
+	 */
+	if (unlikely(xdpf->headroom < sizeof(struct status_64))) {
+		xdp_return_frame_rx_napi(xdpf);
+		priv->dev->stats.tx_dropped++;
+		return 0;
+	}
+	tsb = xdpf->data - sizeof(struct status_64);
+	((struct status_64 *)tsb)->tx_csum_info = 0;
+	len = xdpf->len + sizeof(struct status_64);
+
 	__netif_tx_lock_bh(txq);
+	spin_lock(&ring->lock);
 
 	if (ring->free_bds < 1) {
+		spin_unlock(&ring->lock);
 		__netif_tx_unlock_bh(txq);
 		xdp_return_frame_rx_napi(xdpf);
-		return -ENOSPC;
+		priv->dev->stats.tx_dropped++;
+		return 0;
 	}
 
 	tx_cb = bcmgenet_get_txcb(priv, ring);
 
 	/* XDP_TX buffer is page_pool-backed, use page DMA addr directly */
 	page = virt_to_head_page(xdpf->data);
-	dma = page_pool_get_dma_addr(page) +
-	      (xdpf->data - page_address(page));
-	dma_sync_single_for_device(&priv->pdev->dev, dma, xdpf->len,
+	dma = page_pool_get_dma_addr(page) + (tsb - page_address(page));
+	dma_sync_single_for_device(&priv->pdev->dev, dma, len,
 				   DMA_TO_DEVICE);
 
 	tx_cb->xdpf = xdpf;
 	tx_cb->is_xdp = true;
+	tx_cb->xdp_map = false;
 	dma_unmap_addr_set(tx_cb, dma_addr, dma);
-	dma_unmap_len_set(tx_cb, dma_len, xdpf->len);
+	dma_unmap_len_set(tx_cb, dma_len, len);
 
-	len_stat = (xdpf->len << DMA_BUFLENGTH_SHIFT) |
+	len_stat = (len << DMA_BUFLENGTH_SHIFT) |
 		   (priv->hw_params->qtag_mask << DMA_TX_QTAG_SHIFT) |
 		   DMA_TX_APPEND_CRC | DMA_SOP | DMA_EOP;
 
@@ -3840,6 +3869,7 @@ static int bcmgenet_xdp_xmit_back(struct bcmgenet_priv *priv,
 	bcmgenet_tdma_ring_writel(priv, ring->index,
 				  ring->prod_index, TDMA_PROD_INDEX);
 
+	spin_unlock(&ring->lock);
 	__netif_tx_unlock_bh(txq);
 	return 0;
 }
@@ -3859,16 +3889,28 @@ static int bcmgenet_xdp_xmit(struct net_device *dev, int n,
 		return -EINVAL;
 
 	__netif_tx_lock_bh(txq);
+	spin_lock(&ring->lock);
 
 	for (i = 0; i < n; i++) {
 		struct xdp_frame *xdpf = frames[i];
+		void *tsb;
+		u32 len;
 
 		if (ring->free_bds < 1)
 			break;
 
+		/* The MAC consumes a 64-byte TSB at the start of every TX
+		 * buffer (TBUF_64B_EN); build one in the frame headroom.
+		 */
+		if (unlikely(xdpf->headroom < sizeof(struct status_64)))
+			break;
+		tsb = xdpf->data - sizeof(struct status_64);
+		((struct status_64 *)tsb)->tx_csum_info = 0;
+		len = xdpf->len + sizeof(struct status_64);
+
 		tx_cb = bcmgenet_get_txcb(priv, ring);
 
-		dma = dma_map_single(&priv->pdev->dev, xdpf->data, xdpf->len,
+		dma = dma_map_single(&priv->pdev->dev, tsb, len,
 				     DMA_TO_DEVICE);
 		if (dma_mapping_error(&priv->pdev->dev, dma)) {
 			bcmgenet_put_txcb(priv, ring);
@@ -3877,10 +3919,11 @@ static int bcmgenet_xdp_xmit(struct net_device *dev, int n,
 
 		tx_cb->xdpf = xdpf;
 		tx_cb->is_xdp = true;
+		tx_cb->xdp_map = true;
 		dma_unmap_addr_set(tx_cb, dma_addr, dma);
-		dma_unmap_len_set(tx_cb, dma_len, xdpf->len);
+		dma_unmap_len_set(tx_cb, dma_len, len);
 
-		len_stat = (xdpf->len << DMA_BUFLENGTH_SHIFT) |
+		len_stat = (len << DMA_BUFLENGTH_SHIFT) |
 			   (priv->hw_params->qtag_mask << DMA_TX_QTAG_SHIFT) |
 			   DMA_TX_APPEND_CRC | DMA_SOP | DMA_EOP;
 
@@ -3896,6 +3939,7 @@ static int bcmgenet_xdp_xmit(struct net_device *dev, int n,
 		bcmgenet_tdma_ring_writel(priv, ring->index,
 					  ring->prod_index, TDMA_PROD_INDEX);
 
+	spin_unlock(&ring->lock);
 	__netif_tx_unlock_bh(txq);
 	return nxmit;
 }
