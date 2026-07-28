@@ -197,6 +197,122 @@ grep $IFACE /proc/interrupts           # expect 3 vectors: rx, tx, other
 **Pass:** no watchdog, no BQL stall, identical T5/T8 results in both
 interrupt modes.
 
+### T11 — Non-XDP / ethtool feature matrix
+
+The page_pool RX path is active in these forks **even with no XDP
+program attached**, so plain-traffic behavior under feature toggles is
+first-class coverage, not just regression courtesy.  Run each toggle
+while a T3-style integrity stream is flowing (no XDP attached, then a
+spot-check with `xdp_pass` attached), and verify: the toggle succeeds
+(or refuses cleanly), the stream stays `corrupt=0`, counters stay
+consistent, dmesg stays clean.
+
+All drivers:
+
+```bash
+ethtool -K $IFACE rx-checksum off && sleep 5 && ethtool -K $IFACE rx-checksum on
+ip link set dev $IFACE promisc on && sleep 5 && ip link set dev $IFACE promisc off
+ethtool -A $IFACE rx off tx off; ethtool -A $IFACE rx on tx on   # if supported
+```
+
+genet: the `rx-checksum` toggle matters — the RXCSUM readout comes from
+the RSB, the exact region the sync fix rescued.  Verify with an iperf3
+TCP run in each state plus `nstat | grep InCsumErrors`.
+
+e1000e / r8169 (length-handling interplay with the new clamps):
+
+```bash
+ethtool -K $IFACE rx-fcs on    # frames now carry FCS; frametest must stay clean
+ethtool -K $IFACE rx-all on    # accept bad frames; expect no corruption of good ones
+ethtool -K $IFACE rx-all off; ethtool -K $IFACE rx-fcs off
+```
+
+macb (both branches of the new pad+FCS+`TX_NOCRC` path):
+
+```bash
+ethtool -k $IFACE | grep tx-checksum      # note the active csum feature
+ethtool -K $IFACE tx-checksum-ip-generic off
+# rerun T5 runt sweep (-s 34:60): HW pad/CRC branch
+ethtool -K $IFACE tx-checksum-ip-generic on
+# rerun T5 runt sweep: SW pad+FCS+TX_NOCRC branch
+```
+
+e1000e extras:
+
+```bash
+ethtool -t $IFACE              # offline self-test: registers, EEPROM,
+                               # interrupt, loopback (link drops briefly);
+                               # loopback exercises TX+RX rings peer-free
+ethtool -G $IFACE rx 512 tx 512   # ring resize with xdp_pass attached + traffic
+ethtool -G $IFACE rx 256 tx 256
+ethtool -C $IFACE rx-usecs 50; ethtool -C $IFACE rx-usecs 3   # during T10 too
+```
+
+**Pass:** every toggle round-trips, streams stay clean in both states,
+`ethtool -t` reports PASS on all sub-tests, and after `-G` the ring
+comes back with XDP still in driver mode.
+
+### T12 — Link, speed and autonegotiation (no XDP)
+
+1. **Plain link flap:** `for i in $(seq 20); do ip link set dev $IFACE down;
+   sleep 1; ip link set dev $IFACE up; sleep 3; done` with a background
+   ping — link must return every cycle; dmesg clean.  ⚠ console.
+2. **Physical cable pull:** once per card, under traffic.  Reconnect
+   must renegotiate and resume within seconds.
+3. **Speed matrix:** for each of 1000/100/10 (skip 10 where
+   unsupported):
+
+   ```bash
+   ethtool -s $IFACE speed $S duplex full autoneg off
+   sleep 5; ethtool $IFACE | grep -E "Speed|Duplex|Link"
+   # short T3 integrity run at this speed, then:
+   ethtool -s $IFACE autoneg on
+   ```
+
+   **Pass:** link establishes at each forced speed, integrity clean,
+   autoneg restores 1000 at the end.
+4. **Optional — kernel `forwarding/ethtool.sh`:** the kernel's
+   autoneg/forced-speed combination suite needs *two connected netdevs
+   on one host* — usable if you give a PC a second (e.g. USB) NIC cabled
+   to the DUT port.  From a kernel source tree matching the running
+   kernel: `tools/testing/selftests/net/forwarding/`, set `NETIFS` per
+   its README, run `ethtool.sh` and `ethtool_extended_state.sh`.
+
+### T13 — Kernel selftests: `drivers/net` (real-hardware suite)
+
+The kernel's own NIC test suite (used by netdev CI) runs against real
+hardware with a peer over SSH — exactly this plan's topology.  From a
+kernel source tree **matching the running kernel** (Debian:
+`apt source linux`, or the rpi kernel git at the right tag):
+
+```bash
+cd tools/testing/selftests/drivers/net
+# authoritative setup doc: README.rst in this directory
+export NETIF=$IFACE
+export LOCAL_V4=<dut-ip> REMOTE_V4=<peer-ip>
+export REMOTE_TYPE=ssh REMOTE_ARGS=root@<peer-ip>
+./ping.py
+./stats.py           # ethtool -S vs rtnl consistency
+./queues.py
+cd hw
+./csum.py            # checksum offload correctness (genet RSB readout!)
+./pp_alloc_fail.py   # injected page_pool alloc failures
+./rss_ctx.py         # will skip on single-queue NICs - fine
+```
+
+Notes:
+
+* `pp_alloc_fail.py` is the highlight: it *deterministically* drives
+  the RX refill-failure paths (genet's refill `break`, r8169's
+  NULL-page skip) that are otherwise only reachable under real OOM.
+  Requires kernel error-injection support
+  (`CONFIG_FUNCTION_ERROR_INJECTION` + failslab/debugfs); check
+  availability first, and expect to enable it via a custom kernel on
+  the Pis if the stock config lacks it.
+* Tests report SKIP when a capability is missing — SKIP is fine, FAIL
+  and kernel splats are not.
+* Run once without XDP and once with `xdp_pass` attached.
+
 ---
 
 ## Hardware matrix
@@ -212,7 +328,8 @@ interrupt modes.
 | PC, RTL8111/8168 rev 19 (amd64) | r8169 | first: `dmesg \| grep -i "XID"` and note the driver's detected chip — the short-frame padding path is active only on `RTL_GIGA_MAC_VER_34` and `VER_61+`; record which one this card is | T1–T9 |
 
 Per-card execution order: T1 → T2 → T3(soak) → T4 → T5 → T6(soak) →
-T7 → T8 → [T3j/T10 where applicable] → T9 last.
+T7 → T8 → T11 → T12 → [T3j/T10 where applicable] → T9 last.  T13 is
+independent and can run on a separate day (it reconfigures addresses).
 
 ## Traceability: fix → test that would catch its regression
 
@@ -225,8 +342,10 @@ T7 → T8 → [T3j/T10 where applicable] → T9 last.
 | 7998ed7 | e1000e sync/EOP-hoist/jumbo offsets/PS bypass/pad17/DOWN check | T3, T3j, T5 (runts), T8 |
 | 723a687 | macb completion-loop lockup, kick_tx deadlock, sync-for-device, double-free, BQL, len clamp | T5 run 1 (lockup), T5-concurrency (deadlock, probabilistic), T5/T6 (sync-for-device: corrupt echoes), post-T5 ping (BQL) |
 | 1a7458d | e1000e TX completion via NAPI | T10 |
-| 5d0ec9c | macb pad+soft-FCS+TX_NOCRC | T5 runt sweep on RPi5 |
+| 5d0ec9c | macb pad+soft-FCS+TX_NOCRC | T5 runt sweep on RPi5; T11 csum-off/on pair covers both branches |
 | 699c989 | macb RBOF = 0 scheme | T1/T3 on RPi5 (any correct RX proves it) |
+| 630aea2 | genet refill-failure `break` | T13 `pp_alloc_fail.py` (deterministic), memory-pressure variant |
+| d469a05 (part) | r8169 NULL-page skip after refill failure | T13 `pp_alloc_fail.py` (deterministic) |
 
 ## Known coverage gaps
 
@@ -240,6 +359,12 @@ T7 → T8 → [T3j/T10 where applicable] → T9 last.
   doesn't support it.
 * **macb kick_tx deadlock**: T5-concurrency triggers it only
   probabilistically; deterministic proof needs a lockdep kernel (below).
+* **`forwarding/ethtool.sh` (T12.4)** needs two connected netdevs on one
+  host — only covered where a PC gets a second NIC cabled to the DUT
+  port.
+* **`pp_alloc_fail.py` (T13)** depends on kernel error-injection
+  support; on stock Pi OS / Debian kernels this may require a custom
+  kernel build.
 
 ## Optional deep checks (custom debug kernel)
 
