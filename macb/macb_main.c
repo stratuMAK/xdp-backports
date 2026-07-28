@@ -1538,6 +1538,15 @@ static int macb_tx_complete(struct macb_queue *queue, int budget)
 	return packets;
 }
 
+/* The page offset is baked into the RX descriptor address, whose bits
+ * [1:0] are the RX_USED/RX_WRAP flags, and macb_init_hw() additionally
+ * programs RBOF with NET_IP_ALIGN.  Both are only coherent when
+ * NET_IP_ALIGN is 0 (arm64/x86); refuse to build a silently broken
+ * driver elsewhere.
+ */
+static_assert(NET_IP_ALIGN == 0,
+	      "gem page_pool RX assumes NET_IP_ALIGN == 0");
+
 static unsigned int gem_rx_page_offset(void)
 {
 	return XDP_PACKET_HEADROOM + NET_IP_ALIGN;
@@ -2734,12 +2743,41 @@ static int macb_xdp_queue_one(struct macb *bp, struct macb_queue *queue,
 	struct macb_dma_desc *desc, *next_desc;
 	unsigned int entry, next_entry;
 	dma_addr_t mapping;
+	bool nocrc = false;
 	unsigned int len;
 
 	if (unlikely(xdp_frame_has_frags(xdpf)))
 		return -EOPNOTSUPP;
 
 	len = xdpf->len;
+
+	/* Mirror macb_pad_and_fcs(): with TX checksum offload enabled the
+	 * csum engine mangles padded runt frames (Zynq erratum), so frames
+	 * that do not use the offload -- XDP frames never do -- get SW
+	 * padding and FCS in the frame tailroom, and TX_NOCRC tells the
+	 * MAC to leave the frame alone. */
+	if (bp->dev->features & NETIF_F_HW_CSUM) {
+		unsigned int padlen = len < ETH_ZLEN ? ETH_ZLEN - len : 0;
+		u8 *tail = (u8 *)xdpf->data + len;
+		u32 fcs;
+
+		if (unlikely((void *)tail + padlen + ETH_FCS_LEN >
+			     (void *)xdpf + xdpf->frame_sz -
+			     SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))
+			return -EINVAL;
+
+		memset(tail, 0, padlen);
+		fcs = crc32_le(~0, xdpf->data, len + padlen);
+		fcs = ~fcs;
+		tail += padlen;
+		tail[0] = fcs		& 0xff;
+		tail[1] = (fcs >> 8)	& 0xff;
+		tail[2] = (fcs >> 16)	& 0xff;
+		tail[3] = (fcs >> 24)	& 0xff;
+		len += padlen + ETH_FCS_LEN;
+		nocrc = true;
+	}
+
 	if (unlikely(!len || len > bp->max_tx_length))
 		return -EINVAL;
 
@@ -2793,6 +2831,7 @@ static int macb_xdp_queue_one(struct macb *bp, struct macb_queue *queue,
 	macb_set_addr(bp, desc, mapping);
 	wmb();
 	desc->ctrl = len | MACB_BIT(TX_LAST) |
+		     (nocrc ? MACB_BIT(TX_NOCRC) : 0) |
 		     (entry == bp->tx_ring_size - 1 ? MACB_BIT(TX_WRAP) : 0);
 
 	queue->tx_head++;
