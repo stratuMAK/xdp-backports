@@ -1538,18 +1538,15 @@ static int macb_tx_complete(struct macb_queue *queue, int budget)
 	return packets;
 }
 
-/* The page offset is baked into the RX descriptor address, whose bits
- * [1:0] are the RX_USED/RX_WRAP flags, and macb_init_hw() additionally
- * programs RBOF with NET_IP_ALIGN.  Both are only coherent when
- * NET_IP_ALIGN is 0 (arm64/x86); refuse to build a silently broken
- * driver elsewhere.
+/* Offset of the frame within an RX page.  It is baked into the RX
+ * descriptor buffer address, whose bits [1:0] are the RX_USED/RX_WRAP
+ * flags, so it must stay 4-byte aligned -- which is why GEM runs with
+ * RBOF = 0 and no NET_IP_ALIGN adjustment (see macb_init_hw()); like
+ * other XDP drivers, eth data is not IP-aligned.
  */
-static_assert(NET_IP_ALIGN == 0,
-	      "gem page_pool RX assumes NET_IP_ALIGN == 0");
-
 static unsigned int gem_rx_page_offset(void)
 {
-	return XDP_PACKET_HEADROOM + NET_IP_ALIGN;
+	return XDP_PACKET_HEADROOM;
 }
 
 static unsigned int gem_rx_page_alloc_size(struct macb *bp)
@@ -3493,7 +3490,12 @@ static void macb_init_hw(struct macb *bp)
 	macb_set_hwaddr(bp);
 
 	config = macb_mdc_clk_div(bp);
-	config |= MACB_BF(RBOF, NET_IP_ALIGN);	/* Make eth data aligned */
+	/* GEM page_pool RX needs RBOF = 0: the frame offset is baked into
+	 * the descriptor buffer address (gem_rx_page_offset()), which must
+	 * stay 4-byte aligned as its low bits are the RX_USED/RX_WRAP
+	 * flags. */
+	if (!macb_is_gem(bp))
+		config |= MACB_BF(RBOF, NET_IP_ALIGN);	/* Make eth data aligned */
 	config |= MACB_BIT(DRFCS);		/* Discard Rx FCS */
 	if (bp->caps & MACB_CAPS_JUMBO)
 		config |= MACB_BIT(JFRAME);	/* Enable jumbo frames */

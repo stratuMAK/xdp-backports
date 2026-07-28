@@ -109,9 +109,11 @@ XDP TX paths (`XDP_TX` and redirect *into* these devices via
 `ndo_xdp_xmit`) are code-reviewed and fixed but have seen less runtime
 exposure.
 
-- **macb**: the RX buffer offset scheme assumes `NET_IP_ALIGN == 0`
-  (true on arm64/x86); other architectures are rejected at compile
-  time rather than supported.
+- **macb**: GEM RX runs with a zero receive-buffer offset (RBOF) and
+  non-IP-aligned eth data, like other XDP drivers; on
+  `NET_IP_ALIGN != 0` architectures (32-bit ARM) this builds and is
+  believed structurally correct, but has never been runtime-tested
+  there.
 
 Note that `dev->xdp_features` does not gate native program attach
 (`ndo_bpf` alone decides that); it is required for these devices to be
