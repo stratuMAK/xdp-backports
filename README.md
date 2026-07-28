@@ -101,6 +101,29 @@ EtherCAT master using the `xdp-native` transport.
 - Intel I219-LM (x86_64), kernel 6.1-rt
 - 3 EtherCAT slaves via native XDP transport
 
+## Known limitations
+
+The RX path (page_pool + XDP redirect, as used by the AF_XDP EtherCAT
+transport in copy mode) is the tested, supported path on all drivers.
+The XDP TX paths (`XDP_TX` and redirect *into* these devices via
+`ndo_xdp_xmit`) have known gaps:
+
+- **e1000e**: in MSI-X interrupt mode (82574/82583 only — PCH parts such
+  as I217/I218/I219 always use MSI) TX completion runs in hardirq
+  context, where returning XDP frames (`xdp_return_frame()`) is not
+  legal.  Do not use `XDP_TX`/redirect-into on 82574 hardware until TX
+  completion is routed through NAPI.
+- **macb**: XDP-transmitted frames bypass the skb path's pad + soft-FCS +
+  `TX_NOCRC` workaround for the GEM TX checksum engine erratum, so
+  sub-60-byte frames may be corrupted on affected revisions (e.g. Zynq)
+  when TX checksum offload is enabled.  Additionally, the RX buffer
+  offset scheme assumes `NET_IP_ALIGN == 0` (true on arm64/x86); other
+  architectures are unsupported.
+
+Note that `dev->xdp_features` does not gate native program attach
+(`ndo_bpf` alone decides that); it is required for these devices to be
+valid `XDP_REDIRECT` *targets* and for correct capability reporting.
+
 ## Adding more drivers
 
 Contributions welcome! The general pattern is:
