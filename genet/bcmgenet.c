@@ -38,7 +38,7 @@
 #include <linux/platform_data/bcmgenet.h>
 
 #include <linux/version.h>
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,7,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,12,0)
 #include <asm/unaligned.h>
 #else
 #include <linux/unaligned.h>
@@ -1218,7 +1218,7 @@ static void bcmgenet_get_strings(struct net_device *dev, u32 stringset,
 	case ETH_SS_STATS:
 		for (i = 0; i < BCMGENET_STATS_LEN; i++) {
 			str = bcmgenet_gstrings_stats[i].stat_string;
-			ethtool_puts(&data, str);
+			oot_ethtool_puts(&data, str);
 		}
 		break;
 	}

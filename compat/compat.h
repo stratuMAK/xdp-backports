@@ -28,10 +28,12 @@
  * ──────────────────────────────────────────────────────────────────────────── */
 
 /* kzalloc_objs() was introduced in 6.18.  Provide a simple fallback
- * using kcalloc() for older kernels.
+ * using kcalloc() for older kernels.  It has since been backported into
+ * stable series (6.12.100 has it), so key off the macro rather than the
+ * version -- same reasoning as RUNTIME_PM_OPS above.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,18,0)
 #include <linux/slab.h>
+#ifndef kzalloc_objs
 #define kzalloc_objs(TYPE_OR_VAR, COUNT) \
 	((typeof(TYPE_OR_VAR) *)kcalloc((COUNT), sizeof(typeof(TYPE_OR_VAR)), GFP_KERNEL))
 #endif
@@ -57,6 +59,24 @@
  */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6,5,0)
 static inline void netif_napi_set_irq(struct napi_struct *napi, int irq) {}
+#endif
+
+/* netdev_sw_irq_coalesce_default_on() was introduced in 6.5.  Reimplement it
+ * for older kernels: gro_flush_timeout and napi_defer_hard_irqs have been
+ * net_device members since well before 6.1.  Upstream deliberately skips the
+ * defaults on PREEMPT_RT, so mirror that.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,5,0)
+#include <linux/netdevice.h>
+static inline void netdev_sw_irq_coalesce_default_on(struct net_device *dev)
+{
+	WARN_ON(dev->reg_state == NETREG_REGISTERED);
+
+	if (!IS_ENABLED(CONFIG_PREEMPT_RT)) {
+		dev->gro_flush_timeout = 20000;
+		dev->napi_defer_hard_irqs = 1;
+	}
+}
 #endif
 
 /* netif_queue_set_napi() and the netdev_queue_type enum were introduced in
@@ -92,14 +112,21 @@ static inline void netif_queue_set_napi(struct net_device *dev,
 #endif
 
 /* ethtool_puts() was introduced in 6.9 as a fixed-width string copy helper.
- * On older kernels forward to ethtool_sprintf() which has the same effect.
+ * On older kernels forward to ethtool_sprintf(), which has the same effect.
+ *
+ * Do NOT define a shim under the kernel's own name here: 6.8.y stable
+ * backported ethtool_puts(), so a static definition collides with the real
+ * declaration on those kernels.  Drivers call oot_ethtool_puts(), which is
+ * safe either way.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,9,0)
 #include <linux/ethtool.h>
-static inline void ethtool_puts(u8 **data, const char *str)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,9,0)
+static inline void oot_ethtool_puts(u8 **data, const char *str)
 {
 	ethtool_sprintf(data, "%s", str);
 }
+#else
+#define oot_ethtool_puts(data, str)	ethtool_puts((data), (str))
 #endif
 
 /* struct ethtool_keee (EEE with linkmode bitmaps) was introduced in 6.9.
