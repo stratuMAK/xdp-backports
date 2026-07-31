@@ -108,4 +108,4 @@ modifications:
 
 - Parent directory: macb-xdp out-of-tree module (same build pattern)
 - Upstream reference: `drivers/net/ethernet/intel/e1000e/` in `torvalds/linux`
-- EtherCAT master with XDP transport: `sittner/ethercat`
+- EtherCAT master with XDP transport: `stratuMAK/ethercat`

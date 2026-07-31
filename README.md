@@ -1,11 +1,15 @@
-# legacy-xdp
+# xdp-backports
+
+[![build](https://github.com/stratuMAK/xdp-backports/actions/workflows/build.yml/badge.svg)](https://github.com/stratuMAK/xdp-backports/actions/workflows/build.yml)
 
 Out-of-tree Linux NIC drivers adding native XDP support to legacy hardware
 commonly used for EtherCAT.
 
+Official repository: <https://github.com/stratuMAK/xdp-backports>
+
 ## Motivation
 
-Userspace EtherCAT masters (such as [sittner/ethercat](https://github.com/sittner/ethercat))
+Userspace EtherCAT masters (such as [stratuMAK/ethercat](https://github.com/stratuMAK/ethercat))
 benefit greatly from XDP: eBPF programs run directly in the driver's RX hot path
 — before any `sk_buff` allocation — enabling sub-microsecond packet steering
 with zero kernel-network-stack overhead.
@@ -22,7 +26,7 @@ PREEMPT_RT kernels).
 | `macb/` | Cadence MACB/GEM (Raspberry Pi, Zynq, …) | [raspberrypi/linux](https://github.com/raspberrypi/linux) `rpi-6.18.y` | ✅ Working |
 | `e1000e/` | Intel PRO/1000 (I217/I218/I219, 82574, …) | [torvalds/linux](https://github.com/torvalds/linux) v6.18 | ✅ Working |
 | `genet/` | Broadcom GENET (Raspberry Pi 3/4, …) | [raspberrypi/linux](https://github.com/raspberrypi/linux) `rpi-6.18.y` | ✅ Working |
-| `r8169/` | Realtek RTL8111/8168/8125 | [torvalds/linux](https://github.com/torvalds/linux) v6.18 | 🧪 Testing |
+| `r8169/` | Realtek RTL8111/8168/8125 | [torvalds/linux](https://github.com/torvalds/linux) v6.18 | ✅ Working |
 
 ## Features
 
@@ -59,17 +63,25 @@ make clean
 
 ## DKMS Packages
 
-Each driver can be packaged as a Debian DKMS package that auto-rebuilds the
+Each driver is packaged as a Debian DKMS package that auto-rebuilds the
 module on kernel upgrades.
 
-Build dependencies:
+Prebuilt `.deb` packages for every release are attached to the
+[GitHub releases](https://github.com/stratuMAK/xdp-backports/releases) —
+they are `Architecture: all` (DKMS ships source and builds on the target), so
+the same package works on x86_64 and arm64:
+
+```bash
+sudo apt install dkms
+sudo dpkg -i macb-xdp-dkms_*.deb
+```
+
+To build them yourself:
 
 ```bash
 sudo apt install dpkg-dev debhelper dkms dh-dkms
-```
 
-```bash
-# Build all .deb packages
+# Build all .deb packages (they land in the repo root)
 make deb
 
 # Install a package
@@ -82,6 +94,65 @@ sudo dpkg -i r8169-xdp-dkms_*.deb
 sudo dpkg -r macb-xdp-dkms
 ```
 
+Each package blacklists the matching in-tree module via `/etc/modprobe.d/`.
+
+### Versioning
+
+`debian/changelog` is the single source of truth for the package version.
+DKMS embeds that version in its `/usr/src/<pkg>-<version>/` path, so
+`dkms.conf` and `debian/<pkg>.install` are **generated** at build time from
+their `.in` templates by `debian/rules` — do not edit the generated files.
+
+To bump the version across all four drivers:
+
+```bash
+# explicit entry text
+scripts/set-version.sh 6.18.36+xdp2 "What changed."
+
+# or derive the entries from git (what the release workflow does)
+scripts/set-version.sh --from-git 6.18.36+xdp2
+```
+
+With `--from-git` the changelog entries are the commit subjects since the
+previous tag, filtered per driver to the paths that end up in that driver's
+package — so `genet`'s changelog does not list `macb` fixes. The committed
+changelog stays valid on its own, so `make deb` still works in a fresh clone
+without git history.
+
+## Continuous Integration
+
+| Workflow | Trigger | What it does |
+|----------|---------|--------------|
+| `build.yml` | push, PR | Compile-tests every driver against mainline 6.1 / 6.6 / 6.12 / 6.18 on x86_64 and arm64, builds and verifies the `.deb` packages, uploads them as artifacts |
+| `release.yml` | tag `v*` | Runs the full compile matrix, stamps the version from the tag, builds the four `.deb`s and publishes them on a GitHub release with checksums |
+
+Cutting a release is therefore just:
+
+```bash
+git tag v6.18.36+xdp2
+git push origin v6.18.36+xdp2
+```
+
+The compile matrix uses mainline tarballs prepared with
+`scripts/prepare-kernel.sh`, which you can also run locally:
+
+```bash
+sudo apt install bc bison flex libelf-dev libssl-dev rsync
+KDIR=$(scripts/prepare-kernel.sh 6.1 x86_64 /tmp/kernels)
+make KDIR="$KDIR"
+```
+
+Every driver is built on every kernel/arch combination — no per-architecture
+exceptions. `prepare-kernel.sh` starts from `defconfig` and explicitly enables
+the options the drivers' headers depend on (OF, phylib, phylink, PTP, XDP), so
+the SoC drivers are compile-tested on x86_64 too.
+
+The matrix pins the current **point release** of each longterm series, not the
+`.0` release. This matters: stable backports move APIs into older series, so
+e1000e builds fine on 6.1.180 (and on Debian's `6.1.0-rt-amd64`) while failing
+against a vanilla 6.1.0 that nobody actually runs. Bump the pinned versions
+periodically against <https://www.kernel.org/releases.json>.
+
 ## Usage
 
 ```bash
@@ -92,13 +163,14 @@ ip link set dev eth0 xdp obj xdp_pass.o sec xdp
 ip link set dev eth0 xdp off
 ```
 
-Works with the [sittner/ethercat](https://github.com/sittner/ethercat) userspace
+Works with the [stratuMAK/ethercat](https://github.com/stratuMAK/ethercat) userspace
 EtherCAT master using the `xdp-native` transport.
 
 ## Tested on
 
 - Raspberry Pi 4/5 (aarch64), kernel 6.1-rt / 6.18-rt
 - Intel I219-LM (x86_64), kernel 6.1-rt
+- Realtek RTL8111/8168 (x86_64)
 - 3 EtherCAT slaves via native XDP transport
 
 ## Adding more drivers
