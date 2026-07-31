@@ -16,6 +16,11 @@ modules.order
 *.buildinfo
 *.changes
 
+# generated from *.in templates at package build time (version comes from
+# debian/changelog); see scripts/set-version.sh
+/*/dkms.conf
+**/debian/*-xdp-dkms.install
+
 # debhelper build artifacts
 debian/.debhelper/
 debian/debhelper-build-stamp

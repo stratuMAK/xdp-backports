@@ -1,0 +1,7 @@
+*.c /usr/src/genet-xdp-@VERSION@/genet/
+*.h /usr/src/genet-xdp-@VERSION@/genet/
+Kbuild /usr/src/genet-xdp-@VERSION@/genet/
+Makefile /usr/src/genet-xdp-@VERSION@/genet/
+../compat/compat.h /usr/src/genet-xdp-@VERSION@/compat/
+dkms.conf /usr/src/genet-xdp-@VERSION@/
+genet-xdp.conf /etc/modprobe.d/

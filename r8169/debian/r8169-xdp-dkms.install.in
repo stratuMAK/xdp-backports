@@ -1,0 +1,7 @@
+*.c /usr/src/r8169-xdp-@VERSION@/r8169/
+*.h /usr/src/r8169-xdp-@VERSION@/r8169/
+Kbuild /usr/src/r8169-xdp-@VERSION@/r8169/
+Makefile /usr/src/r8169-xdp-@VERSION@/r8169/
+../compat/compat.h /usr/src/r8169-xdp-@VERSION@/compat/
+dkms.conf /usr/src/r8169-xdp-@VERSION@/
+r8169-xdp.conf /etc/modprobe.d/
