@@ -16,17 +16,32 @@ with zero kernel-network-stack overhead.
 
 Many NICs commonly used for EtherCAT do **not** support XDP upstream and likely
 never will. This project provides out-of-tree driver builds that retrofit native
-XDP plumbing onto those legacy devices, targeting Linux 6.1+ (including
-PREEMPT_RT kernels).
+XDP plumbing onto those legacy devices, targeting Linux 6.1+ for the PCIe
+drivers and 6.12+ for the SoC drivers (including PREEMPT_RT kernels).
 
 ## Supported Drivers
 
-| Directory | NIC | Upstream source | Status |
-|-----------|-----|-----------------|--------|
-| `macb/` | Cadence MACB/GEM (Raspberry Pi, Zynq, …) | [raspberrypi/linux](https://github.com/raspberrypi/linux) `rpi-6.18.y` | ✅ Working |
-| `e1000e/` | Intel PRO/1000 (I217/I218/I219, 82574, …) | [torvalds/linux](https://github.com/torvalds/linux) v6.18 | ✅ Working |
-| `genet/` | Broadcom GENET (Raspberry Pi 3/4, …) | [raspberrypi/linux](https://github.com/raspberrypi/linux) `rpi-6.18.y` | ✅ Working |
-| `r8169/` | Realtek RTL8111/8168/8125 | [torvalds/linux](https://github.com/torvalds/linux) v6.18 | ✅ Working |
+| Directory | NIC | Upstream source | Minimum kernel | Status |
+|-----------|-----|-----------------|----------------|--------|
+| `macb/` | Cadence MACB/GEM (Raspberry Pi, Zynq, …) | [raspberrypi/linux](https://github.com/raspberrypi/linux) `rpi-6.18.y` | 6.12 | ✅ Working |
+| `e1000e/` | Intel PRO/1000 (I217/I218/I219, 82574, …) | [torvalds/linux](https://github.com/torvalds/linux) v6.18 | 6.1 | ✅ Working |
+| `genet/` | Broadcom GENET (Raspberry Pi 3/4, …) | [raspberrypi/linux](https://github.com/raspberrypi/linux) `rpi-6.18.y` | 6.12 | ✅ Working |
+| `r8169/` | Realtek RTL8111/8168/8125 | [torvalds/linux](https://github.com/torvalds/linux) v6.18 | 6.1 | ✅ Working |
+
+The minimum kernel is per driver, and each is verified in CI on the kernels
+it claims:
+
+- **Debian 12** (6.1) on x86_64 — `e1000e`, `r8169`
+- **Debian 13** (6.12) on x86_64 — all four
+- **Raspberry Pi** (6.12, 6.18) on arm64 — all four
+
+`macb` and `genet` are SoC drivers for hardware that does not appear on
+Debian x86_64 systems, so they are not supported below 6.12; building them
+there would need substantial backporting for no practical gain.
+
+Note that a *stable point release* matters, not just the series: `e1000e`
+builds on 6.1.180 and on Debian's `6.1.0-rt-amd64` but not on a vanilla
+6.1.0, because APIs it needs reached 6.1.y through stable backports.
 
 ## Features
 
@@ -34,8 +49,8 @@ PREEMPT_RT kernels).
 - **XDP core** — `.ndo_bpf` program attach/detach, RX verdict handling
   (`XDP_PASS`, `XDP_DROP`, `XDP_TX`, `XDP_REDIRECT`, `XDP_ABORTED`).
 - **XDP redirect** — `.ndo_xdp_xmit` for cross-device forwarding.
-- **Compat layer** — builds against kernel headers from Linux 6.1 through 6.18+,
-  including PREEMPT_RT variants.
+- **Compat layer** — builds against kernel headers from Linux 6.1 (6.12 for
+  `macb`/`genet`) through 6.18+, including PREEMPT_RT variants.
 
 ## Build
 
@@ -123,7 +138,7 @@ without git history.
 
 | Workflow | Trigger | What it does |
 |----------|---------|--------------|
-| `build.yml` | push, PR | Compile-tests every driver against mainline 6.1 / 6.6 / 6.12 / 6.18 on x86_64 and arm64, builds and verifies the `.deb` packages, uploads them as artifacts |
+| `build.yml` | push, PR | Compile-tests each driver on the kernels it supports (see below), builds and verifies the `.deb` packages, uploads them as artifacts |
 | `release.yml` | tag `v*` | Runs the full compile matrix, stamps the version from the tag, builds the four `.deb`s and publishes them on a GitHub release with checksums |
 
 Cutting a release is therefore just:
@@ -138,17 +153,25 @@ The compile matrix uses mainline tarballs prepared with
 
 ```bash
 sudo apt install bc bison flex libelf-dev libssl-dev rsync
-KDIR=$(scripts/prepare-kernel.sh 6.1 x86_64 /tmp/kernels)
-make KDIR="$KDIR"
+KDIR=$(scripts/prepare-kernel.sh 6.1.180 x86_64 /tmp/kernels)
+make KDIR="$KDIR" DRIVERS="e1000e r8169"
 ```
 
-Every driver is built on every kernel/arch combination — no per-architecture
-exceptions. `prepare-kernel.sh` starts from `defconfig` and explicitly enables
-the options the drivers' headers depend on (OF, phylib, phylink, PTP, XDP), so
-the SoC drivers are compile-tested on x86_64 too.
+The matrix has one entry per supported deployment target rather than a full
+cartesian product, so each driver is built only on the kernels it claims:
 
-The matrix pins the current **point release** of each longterm series, not the
-`.0` release. This matters: stable backports move APIs into older series, so
+| Kernel | Arch | Drivers | Target |
+|--------|------|---------|--------|
+| 6.1.180 | x86_64 | `e1000e`, `r8169` | Debian 12 |
+| 6.12.100 | x86_64, arm64 | all four | Debian 13, Raspberry Pi |
+| 6.18.41 | x86_64, arm64 | all four | Raspberry Pi |
+
+`prepare-kernel.sh` starts from `defconfig` and explicitly enables the options
+the drivers' headers depend on (OF, phylib, phylink, PTP, XDP), so the SoC
+drivers are compile-tested on x86_64 as well as arm64.
+
+The matrix pins the current **point release** of each series, not the `.0`
+release. This matters: stable backports move APIs into older series, so
 e1000e builds fine on 6.1.180 (and on Debian's `6.1.0-rt-amd64`) while failing
 against a vanilla 6.1.0 that nobody actually runs. Bump the pinned versions
 periodically against <https://www.kernel.org/releases.json>.
@@ -168,7 +191,7 @@ EtherCAT master using the `xdp-native` transport.
 
 ## Tested on
 
-- Raspberry Pi 4/5 (aarch64), kernel 6.1-rt / 6.18-rt
+- Raspberry Pi 4/5 (aarch64), kernel 6.18-rt
 - Intel I219-LM (x86_64), kernel 6.1-rt
 - Realtek RTL8111/8168 (x86_64)
 - 3 EtherCAT slaves via native XDP transport

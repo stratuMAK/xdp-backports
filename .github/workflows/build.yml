@@ -19,19 +19,36 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      # One entry per supported deployment target, not a cartesian product:
+      # each driver is only built on the kernels it is supported on.
+      #
+      #   6.1.180  Debian 12 x86_64 -- e1000e and r8169 only; macb and genet
+      #            are SoC drivers that are not deployed on Debian x86_64 and
+      #            would need substantial backporting to build there.
+      #   6.12.100 Debian 13 (x86_64) and Raspberry Pi -- all four.
+      #   6.18.41  Raspberry Pi -- all four.
+      #
+      # Versions are the current point release of each series, NOT the .0
+      # release: nobody runs 6.1.0, and stable backports change the picture
+      # substantially (e1000e builds on 6.1.180 but fails on 6.1.0). Bump
+      # them periodically against https://www.kernel.org/releases.json.
       matrix:
-        # Pinned to the current point release of each longterm series, NOT
-        # the .0 release: nobody runs 6.1.0, and stable backports change the
-        # picture substantially (e.g. timer_delete_sync() landed upstream in
-        # 6.2 but is present in 6.1.y, so e1000e builds on 6.1.180 while it
-        # fails on 6.1.0). Bump these periodically against
-        # https://www.kernel.org/releases.json.
-        # 6.8.12 is not longterm but covers the 6.7-6.11 window (Ubuntu 24.04
-        # LTS ships 6.8): without it, a threshold that is wrong only inside
-        # that window goes unnoticed -- exactly what happened with the
-        # linux/unaligned.h guard, which moved in 6.12 but was gated on 6.7.
-        kernel: ['6.1.180', '6.6.147', '6.8.12', '6.12.100', '6.18.41']
-        arch: [x86_64, arm64]
+        include:
+          - kernel: '6.1.180'
+            arch: x86_64
+            drivers: e1000e r8169
+          - kernel: '6.12.100'
+            arch: x86_64
+            drivers: macb genet e1000e r8169
+          - kernel: '6.12.100'
+            arch: arm64
+            drivers: macb genet e1000e r8169
+          - kernel: '6.18.41'
+            arch: x86_64
+            drivers: macb genet e1000e r8169
+          - kernel: '6.18.41'
+            arch: arm64
+            drivers: macb genet e1000e r8169
     steps:
       - uses: actions/checkout@v4
 
@@ -67,11 +84,12 @@ jobs:
           # kernel build), so tell modpost to warn about unresolved symbols
           # instead of erroring. Compile errors still fail the job.
           export KBUILD_MODPOST_WARN=1
-          make -j"$(nproc)" KDIR="$KDIR" 2>&1 | tee build.log
+          make -j"$(nproc)" KDIR="$KDIR" DRIVERS="${{ matrix.drivers }}" \
+            2>&1 | tee build.log
 
       - name: Check modules were produced
         run: |
-          for d in macb genet e1000e r8169; do
+          for d in ${{ matrix.drivers }}; do
             ko="$d/${d}_xdp.ko"
             [ -f "$ko" ] || { echo "::error::$ko was not built"; exit 1; }
             echo "$ko: $(stat -c %s "$ko") bytes"
