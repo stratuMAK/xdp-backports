@@ -313,4 +313,111 @@ static inline void page_pool_dma_sync_for_cpu(const struct page_pool *pool,
 #define OOT_PLATFORM_REMOVE(fn)        .remove = fn##__remove_compat
 #endif
 
+/* ────────────────────────────────────────────────────────────────────────────
+ * Workqueue helpers
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/* disable_work(), disable_work_sync() and enable_work() were introduced in
+ * 6.10.  They add a disable counter on top of cancel_work[_sync](): while a
+ * work item is disabled, queueing it is rejected outright.
+ *
+ * On older kernels map them onto the cancel_work[_sync]() pattern the same
+ * drivers used before the conversion.  The counter itself cannot be
+ * emulated, so a work item "disabled" this way can still be re-queued;
+ * callers that rely on that must keep their own guard (r8169, the only user
+ * here, gates rtl_task() on its own flag bitmap and on netif_running()).
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,10,0)
+#include <linux/workqueue.h>
+static inline bool disable_work(struct work_struct *work)
+{
+	return cancel_work(work);
+}
+static inline bool disable_work_sync(struct work_struct *work)
+{
+	return cancel_work_sync(work);
+}
+static inline bool enable_work(struct work_struct *work)
+{
+	return false;
+}
+#endif
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * netdev queue helpers
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/* netif_subqueue_completed_wake() was introduced in 6.6.  Express it with
+ * the pieces netdev_queues.h already provides on 6.1: account the completed
+ * packets, then wake the queue if enough descriptors are free again.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,6,0)
+#include <net/netdev_queues.h>
+#define netif_subqueue_completed_wake(dev, idx, pkts, bytes, get_desc, start_thrs) \
+	do {								\
+		struct netdev_queue *_txq;				\
+									\
+		if ((pkts) && (bytes)) {				\
+			_txq = netdev_get_tx_queue((dev), (idx));	\
+			netdev_tx_completed_queue(_txq, (pkts), (bytes)); \
+			netif_txq_maybe_wake(_txq, (get_desc), (start_thrs)); \
+		}							\
+	} while (0)
+#endif
+
+/* net_device.wol_enabled moved into the separately allocated
+ * net_device.ethtool state struct in 6.10.  Drivers use this accessor so
+ * the field is reachable on both layouts.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,10,0)
+#define oot_netdev_wol_enabled(dev)	((dev)->wol_enabled)
+#else
+#define oot_netdev_wol_enabled(dev)	((dev)->ethtool->wol_enabled)
+#endif
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * PCI helpers
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/* PCI_IRQ_INTX was named PCI_IRQ_LEGACY before 6.8.  It is a macro, so
+ * #ifndef also covers kernels that backported the new spelling -- but only
+ * if linux/pci.h has already been read, otherwise this defines the fallback
+ * and the kernel header then redefines it.
+ */
+#include <linux/pci.h>
+#ifndef PCI_IRQ_INTX
+#define PCI_IRQ_INTX	PCI_IRQ_LEGACY
+#endif
+
+/* pcim_iomap_region() was introduced in 6.11 as a single-BAR replacement for
+ * pcim_iomap_regions() + pcim_iomap_table().  Build it from those on older
+ * kernels; both return the same managed mapping.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,11,0)
+#include <linux/pci.h>
+static inline void __iomem *pcim_iomap_region(struct pci_dev *pdev, int bar,
+					      const char *name)
+{
+	int rc = pcim_iomap_regions(pdev, BIT(bar), name);
+
+	if (rc)
+		return IOMEM_ERR_PTR(rc);
+
+	return pcim_iomap_table(pdev)[bar];
+}
+#endif
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * PHY helpers (continued)
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/* phy_support_eee() was introduced in 6.9, when phylib stopped advertising
+ * EEE unless the MAC opts in.  Before that phylib advertised EEE by default,
+ * so the correct fallback is to do nothing.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,9,0)
+#include <linux/phy.h>
+static inline void phy_support_eee(struct phy_device *phydev) {}
+#endif
+
 #endif /* _OOT_COMPAT_H_ */

@@ -12,6 +12,16 @@
 
 #include "r8169.h"
 
+/* The LED hw-control offload this file implements needs the led_classdev
+ * hw_control API and the TRIGGER_NETDEV_* enum, which arrived together with
+ * upstream's own r8169_leds.c in 6.8.  On older kernels compile the file
+ * away: upstream r8169 had no LED support there either, and the call sites
+ * in r8169_main.c are already guarded by IS_ENABLED(CONFIG_R8169_LEDS),
+ * which is false on kernels that predate the Kconfig symbol.
+ */
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0)
+
 #define RTL8168_LED_CTRL_OPTION2	BIT(15)
 #define RTL8168_LED_CTRL_ACT		BIT(3)
 #define RTL8168_LED_CTRL_LINK_1000	BIT(2)
@@ -273,3 +283,5 @@ void r8169_remove_leds(struct r8169_led_classdev *leds)
 
 	kfree(leds);
 }
+
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) */

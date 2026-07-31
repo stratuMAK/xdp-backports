@@ -13,13 +13,7 @@
  * PHY / EEE helpers (pre-6.9)
  * ──────────────────────────────────────────────────────────────────────────── */
 
-/* phy_support_eee() was introduced in 6.9 to advertise EEE capabilities
- * during auto-negotiation.  On older kernels this was handled implicitly
- * by the PHY subsystem; a no-op stub is sufficient.
- */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,9,0)
-static inline void phy_support_eee(struct phy_device *phydev) {}
-#endif
+/* phy_support_eee() now lives in ../compat/compat.h -- r8169 needs it too. */
 
 /* phydev->enable_tx_lpi was introduced in 6.9 (EEE rework).  On older
  * kernels use eee_enabled which served the same purpose.

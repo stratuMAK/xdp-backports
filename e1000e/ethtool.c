@@ -2141,11 +2141,19 @@ static int e1000_get_rxfh_fields(struct net_device *netdev,
 }
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) */
 
-/* struct ethtool_keee (with linkmode bitmask fields) was introduced in 6.5.
- * On older kernels the ethtool_ops callbacks use struct ethtool_eee with
- * u32 advertised/supported/lp_advertised fields.
+/* struct ethtool_keee (with linkmode bitmask fields) was introduced in 6.9,
+ * together with the linkmode-based mii_eee_cap1_mod_linkmode_t().  On older
+ * kernels the ethtool_ops callbacks use struct ethtool_eee with u32
+ * advertised/supported/lp_advertised fields.
+ *
+ * This gate used to say 6.5, which broke 6.5-6.8: those kernels are new
+ * enough to take the modern branch, but struct ethtool_keee does not exist
+ * there, so compat.h aliases it to the u32-based struct ethtool_eee and the
+ * mii_eee_cap1_mod_linkmode_t() calls get an integer where they want a
+ * linkmode pointer.  6.6.y and 6.8.y backported that helper but not the
+ * struct, so the mismatch is real and not just a naming difference.
  */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,5,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,9,0)
 static int e1000e_get_eee(struct net_device *netdev, struct ethtool_keee *edata)
 {
 	struct e1000_adapter *adapter = netdev_priv(netdev);
@@ -2261,9 +2269,9 @@ static int e1000e_set_eee(struct net_device *netdev, struct ethtool_keee *edata)
 
 	return 0;
 }
-#else /* LINUX_VERSION_CODE < KERNEL_VERSION(6,5,0) */
+#else /* LINUX_VERSION_CODE < KERNEL_VERSION(6,9,0) */
 
-/* Legacy EEE callbacks for kernels 6.1-6.4 that use struct ethtool_eee
+/* Legacy EEE callbacks for kernels 6.1-6.8 that use struct ethtool_eee
  * with u32 advertised bitmask fields.
  */
 static int e1000e_get_eee(struct net_device *netdev, struct ethtool_eee *edata)
@@ -2375,7 +2383,7 @@ static int e1000e_set_eee(struct net_device *netdev, struct ethtool_eee *edata)
 
 	return 0;
 }
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,5,0) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,9,0) */
 
 
 static int e1000e_get_ts_info(struct net_device *netdev,
