@@ -1,0 +1,130 @@
+name: build
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+  # Called by release.yml so a tag cannot produce a release unless every
+  # driver still compiles across the supported kernel range.
+  workflow_call:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  modules:
+    name: linux ${{ matrix.kernel }} / ${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pinned to the current point release of each longterm series, NOT
+        # the .0 release: nobody runs 6.1.0, and stable backports change the
+        # picture substantially (e.g. timer_delete_sync() landed upstream in
+        # 6.2 but is present in 6.1.y, so e1000e builds on 6.1.180 while it
+        # fails on 6.1.0). Bump these periodically against
+        # https://www.kernel.org/releases.json.
+        # 6.8.12 is not longterm but covers the 6.7-6.11 window (Ubuntu 24.04
+        # LTS ships 6.8): without it, a threshold that is wrong only inside
+        # that window goes unnoticed -- exactly what happened with the
+        # linux/unaligned.h guard, which moved in 6.12 but was gated on 6.7.
+        kernel: ['6.1.180', '6.6.147', '6.8.12', '6.12.100', '6.18.41']
+        arch: [x86_64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libelf-dev libssl-dev rsync
+          if [ "${{ matrix.arch }}" = arm64 ]; then
+            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          fi
+
+      - name: Cache kernel tarball
+        uses: actions/cache@v4
+        with:
+          path: ~/kernel-tarballs
+          key: kernel-tarball-${{ matrix.kernel }}
+
+      - name: Prepare kernel ${{ matrix.kernel }}
+        run: |
+          KDIR="$(scripts/prepare-kernel.sh '${{ matrix.kernel }}' '${{ matrix.arch }}' \
+                    "$RUNNER_TEMP/kernels" ~/kernel-tarballs)"
+          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
+
+      - name: Build modules
+        run: |
+          # pipefail matters: the build is piped into tee below.
+          set -euo pipefail
+          if [ "${{ matrix.arch }}" = arm64 ]; then
+            export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          fi
+          # The prepared tree has no Module.symvers (that would need a full
+          # kernel build), so tell modpost to warn about unresolved symbols
+          # instead of erroring. Compile errors still fail the job.
+          export KBUILD_MODPOST_WARN=1
+          make -j"$(nproc)" KDIR="$KDIR" 2>&1 | tee build.log
+
+      - name: Check modules were produced
+        run: |
+          for d in macb genet e1000e r8169; do
+            ko="$d/${d}_xdp.ko"
+            [ -f "$ko" ] || { echo "::error::$ko was not built"; exit 1; }
+            echo "$ko: $(stat -c %s "$ko") bytes"
+          done
+
+      - name: Report compiler warnings
+        if: always()
+        run: |
+          if grep -E '\bwarning:' build.log > warnings.txt; then
+            {
+              echo "### Warnings — linux ${{ matrix.kernel }} / ${{ matrix.arch }}"
+              echo '```'
+              sort -u warnings.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            sort -u warnings.txt | while read -r w; do echo "::warning::$w"; done
+          else
+            echo "no warnings — linux ${{ matrix.kernel }} / ${{ matrix.arch }}" \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  packages:
+    name: DKMS packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev debhelper dkms dh-dkms lintian
+
+      - name: Build .deb packages
+        run: make deb
+
+      - name: Verify package contents
+        run: scripts/check-deb.sh .
+
+      - name: Lintian
+        continue-on-error: true
+        run: lintian --no-tag-display-limit ./*.deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debs
+          path: '*.deb'
+          if-no-files-found: error
+
+  scripts:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+      - run: shellcheck scripts/*.sh
