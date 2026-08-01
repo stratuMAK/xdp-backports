@@ -1,13 +1,20 @@
 name: build
 
 on:
+  # Only main: PR branches are covered by the pull_request trigger, and
+  # running both would double up CI for every same-repo PR.
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
   workflow_dispatch:
   # Called by release.yml so a tag cannot produce a release unless every
   # driver still compiles across the supported kernel range.
   workflow_call:
+    inputs:
+      upload_artifacts:
+        description: 'Upload the built .deb files as an artifact'
+        type: boolean
+        default: true
 
 concurrency:
   group: build-${{ github.ref }}
@@ -98,7 +105,11 @@ jobs:
       - name: Report compiler warnings
         if: always()
         run: |
-          if grep -E '\bwarning:' build.log > warnings.txt; then
+          if [ ! -f build.log ]; then
+            # Don't claim a clean build when it never got as far as compiling.
+            echo "build log missing (build failed before compilation) — linux ${{ matrix.kernel }} / ${{ matrix.arch }}" \
+              >> "$GITHUB_STEP_SUMMARY"
+          elif grep -E '\bwarning:' build.log > warnings.txt; then
             {
               echo "### Warnings — linux ${{ matrix.kernel }} / ${{ matrix.arch }}"
               echo '```'
@@ -133,7 +144,10 @@ jobs:
         continue-on-error: true
         run: lintian --no-tag-display-limit ./*.deb
 
+      # toJSON distinguishes "input not set" (null, on push/PR runs — upload)
+      # from an explicit false; GitHub's loose == would coerce null to false.
       - uses: actions/upload-artifact@v4
+        if: toJSON(inputs.upload_artifacts) != 'false'
         with:
           name: debs
           path: '*.deb'

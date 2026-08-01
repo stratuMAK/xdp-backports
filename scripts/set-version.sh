@@ -28,6 +28,13 @@ set -euo pipefail
 
 DRIVERS=(macb e1000e genet r8169)
 
+# What a package version must look like: a dotted numeric core (e.g. 6.18.35)
+# optionally followed by a +/~ suffix (e.g. +xdp1, ~rc2). Native source
+# packages (debian/source/format is "3.0 (native)") must not carry a Debian
+# revision, so '-' stays invalid. The dotted-core requirement is what keeps a
+# bare commit SHA like 80af247 from being mistaken for a version.
+VERSION_RE='^[0-9]+\.[0-9]+(\.[0-9]+)*([+~][A-Za-z0-9.+~]*)?$'
+
 usage() {
 	echo "usage: $0 [--from-git [<since>]] <version> [entry text]" >&2
 	exit 2
@@ -41,9 +48,11 @@ while [ $# -gt 0 ]; do
 		--from-git)
 			FROM_GIT=1
 			shift
-			# An optional <since> ref may follow; a version never starts
-			# with 'v' or contains '/', so this stays unambiguous.
-			if [ $# -gt 1 ] && [[ "$1" == v* || "$1" == */* ]]; then
+			# An optional <since> ref may follow. Anything that does not
+			# look like a version (see VERSION_RE) is taken as the ref, so
+			# tags (v6.18.35+xdp1), branches (origin/xdp) and bare SHAs
+			# (80af247) all work without being mistaken for the version.
+			if [ $# -gt 1 ] && ! [[ "$1" =~ $VERSION_RE ]]; then
 				SINCE="$1"
 				shift
 			fi
@@ -58,12 +67,9 @@ done
 VERSION="$1"
 MESSAGE="${2:-Release $VERSION.}"
 
-# Native source packages (debian/source/format is "3.0 (native)") must not
-# carry a Debian revision, so '-' is invalid here; dpkg also requires the
-# version to start with a digit.
-if ! [[ "$VERSION" =~ ^[0-9][A-Za-z0-9.+~]*$ ]]; then
-	echo "error: '$VERSION' is not a valid native package version" >&2
-	echo "       expected: a digit followed by [A-Za-z0-9.+~], no '-'" >&2
+if ! [[ "$VERSION" =~ $VERSION_RE ]]; then
+	echo "error: '$VERSION' is not a valid package version" >&2
+	echo "       expected: dotted numerics plus optional +/~ suffix, e.g. 6.18.35+xdp1" >&2
 	exit 1
 fi
 

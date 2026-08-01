@@ -60,7 +60,14 @@ fi
 
 if [ ! -d "$KDIR" ]; then
 	echo "==> extracting linux-$VERSION" >&2
-	tar -xf "$TARBALL" -C "$DEST"
+	# Extract into a temp dir and rename into place so an interrupted
+	# extraction never leaves a partial $KDIR that looks complete.
+	TMPDIR_EXTRACT="$(mktemp -d "$DEST/.linux-$VERSION.tmp.XXXXXX")"
+	trap 'rm -rf "$TMPDIR_EXTRACT"' EXIT
+	tar -xf "$TARBALL" -C "$TMPDIR_EXTRACT"
+	mv "$TMPDIR_EXTRACT/linux-$VERSION" "$KDIR"
+	rm -rf "$TMPDIR_EXTRACT"
+	trap - EXIT
 fi
 
 # Options the drivers need declared in the headers they include. A plain

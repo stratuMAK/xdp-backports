@@ -14,6 +14,7 @@ set -euo pipefail
 DRIVERS=(macb e1000e genet r8169)
 
 DEBDIR="${1:-.}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 rc=0
 
 fail() { echo "  FAIL: $*" >&2; rc=1; }
@@ -21,19 +22,28 @@ fail() { echo "  FAIL: $*" >&2; rc=1; }
 for d in "${DRIVERS[@]}"; do
 	pkg="$d-xdp-dkms"
 
-	deb=""
-	for candidate in "$DEBDIR/${pkg}_"*.deb; do
-		if [ -f "$candidate" ]; then
-			deb="$candidate"
-			break
-		fi
+	# The version the current tree would build, from the same source of truth
+	# debian/rules uses. Matching the exact filename keeps a stale .deb from
+	# a previous version (alphabetically first in a dirty tree) from being
+	# validated in place of the fresh build.
+	expected="$(cd "$REPO_ROOT/$d" && dpkg-parsechangelog -SVersion)"
+
+	candidates=()
+	for candidate in "$DEBDIR/${pkg}_${expected}_"*.deb; do
+		[ -f "$candidate" ] && candidates+=("$candidate")
 	done
 
-	if [ -z "$deb" ]; then
-		echo "$pkg: no .deb found in $DEBDIR" >&2
+	if [ ${#candidates[@]} -eq 0 ]; then
+		echo "$pkg: no ${pkg}_${expected}_*.deb in $DEBDIR (stale tree? re-run 'make deb')" >&2
+		rc=1
+		continue
+	elif [ ${#candidates[@]} -gt 1 ]; then
+		echo "$pkg: ambiguous — multiple ${pkg}_${expected}_*.deb in $DEBDIR:" >&2
+		printf '  %s\n' "${candidates[@]}" >&2
 		rc=1
 		continue
 	fi
+	deb="${candidates[0]}"
 
 	echo "$pkg: $(basename "$deb")"
 
