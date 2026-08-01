@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            dpkg-dev debhelper dkms dh-dkms
+            dpkg-dev debhelper dkms dh-dkms fakeroot
 
       - name: Derive version
         id: version
