@@ -1311,7 +1311,15 @@ static void macb_tx_error_task(struct work_struct *work)
 	 * network engine about the macb/gem being halted.
 	 */
 	napi_disable(&queue->napi_tx);
-	spin_lock_irqsave(&bp->lock, flags);
+
+	/* tx_ptr_lock excludes the XDP producers (macb_xdp_xmit_back() runs
+	 * from RX NAPI, ndo_xdp_xmit() from other devices' NAPI); neither
+	 * honors the stopped queue state, so without it they could advance
+	 * tx_head while we walk and reset the ring below.  Lock order
+	 * (tx_ptr_lock before bp->lock) matches macb_start_xmit().
+	 */
+	spin_lock_irqsave(&queue->tx_ptr_lock, flags);
+	spin_lock(&bp->lock);
 
 	/* Make sure nobody is trying to queue up new packets */
 	netif_tx_stop_all_queues(bp->dev);
@@ -1413,7 +1421,8 @@ static void macb_tx_error_task(struct work_struct *work)
 	netif_tx_start_all_queues(bp->dev);
 	macb_writel(bp, NCR, macb_readl(bp, NCR) | MACB_BIT(TSTART));
 
-	spin_unlock_irqrestore(&bp->lock, flags);
+	spin_unlock(&bp->lock);
+	spin_unlock_irqrestore(&queue->tx_ptr_lock, flags);
 	napi_enable(&queue->napi_tx);
 }
 
@@ -2885,6 +2894,11 @@ static int macb_xdp_xmit(struct net_device *dev, int n,
 
 	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK))
 		return -EINVAL;
+
+	/* Redirects can arrive after the device has been closed and its
+	 * rings freed; bail out like every upstream XDP driver. */
+	if (unlikely(!netif_running(dev)))
+		return -ENETDOWN;
 
 	spin_lock_irqsave(&queue->tx_ptr_lock, lock_flags);
 	for (i = 0; i < n; i++) {
