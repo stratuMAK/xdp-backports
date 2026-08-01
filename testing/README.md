@@ -22,10 +22,13 @@ WiFi management path).
 DUT and PEER:
 
 ```bash
-apt install clang libbpf-dev libxdp-dev linux-libc-dev xdp-tools \
-            ethtool iperf3
+apt install build-essential clang libbpf-dev libxdp-dev linux-libc-dev \
+            xdp-tools ethtool iperf3
 cd testing && make
 ```
+
+(`build-essential` supplies `make` and the `cc`/gcc toolchain the
+userspace tools are built with; `clang` builds only the BPF objects.)
 
 DUT: the matching `*_xdp` DKMS package installed and the module loaded
 (verify with `ethtool -i IFACE` → `driver:` name, and
@@ -186,7 +189,8 @@ grep $IFACE /proc/interrupts           # expect 3 vectors: rx, tx, other
 
 1. **skb-path regression** (the routing change affects plain traffic
    too): `iperf3` both directions 30 min; small-packet TX flood
-   (`./frametest tx -s 60 -p 50000 -t 600`); watch for TX watchdog /
+   (`./frametest tx -i $IFACE -d $PEERMAC -s 60 -p 50000 -t 600`);
+   watch for TX watchdog /
    stalls; verify the queue drains:
    `cat /sys/class/net/$IFACE/queues/tx-0/byte_queue_limits/inflight`
    returns to 0 after load.

@@ -63,6 +63,17 @@ static void die(const char *what, int err)
 	exit(1);
 }
 
+/* Once the XDP program is attached, every exit path (including the
+ * die()s during XSK setup) must detach it again - a leftover xdp_xsk
+ * with an empty XSKMAP would silently pervert later baseline tests. */
+static int detach_ifindex = -1;
+
+static void detach_on_exit(void)
+{
+	if (detach_ifindex > 0)
+		bpf_xdp_detach(detach_ifindex, XDP_FLAGS_DRV_MODE, NULL);
+}
+
 static void drain_cq(struct ctx *c)
 {
 	uint32_t idx = 0;
@@ -149,9 +160,12 @@ int main(int argc, char **argv)
 
 	/* Native (DRV) mode only: falling back to generic silently would
 	 * invalidate the test. */
+	if (atexit(detach_on_exit))
+		die("atexit", ENOMEM);
 	err = bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_DRV_MODE, NULL);
 	if (err)
 		die("bpf_xdp_attach(DRV_MODE)", err);
+	detach_ifindex = ifindex;
 
 	if (posix_memalign(&c.buf, sysconf(_SC_PAGESIZE),
 			   (size_t)NUM_FRAMES * FRAME_SIZE))
@@ -268,6 +282,7 @@ int main(int argc, char **argv)
 	xsk_socket__delete(c.xsk);
 	xsk_umem__delete(c.umem);
 	bpf_xdp_detach(ifindex, XDP_FLAGS_DRV_MODE, NULL);
+	detach_ifindex = -1;	/* already detached; disarm the atexit hook */
 	bpf_object__close(obj);
 	free(c.buf);
 	return 0;
