@@ -219,6 +219,12 @@ exposure.
   believed structurally correct, but has never been runtime-tested
   there.
 
+- **e1000e**: XDP requires MTU ≤ 1518.  Above that the driver receives
+  each frame as a chain of 2048-byte page segments and there is no
+  multi-buffer XDP support, so attaching a program at jumbo MTU (and
+  raising the MTU into jumbo range while a program is attached) is
+  rejected.  Jumbo frames without XDP are unaffected.
+
 Note that `dev->xdp_features` does not gate native program attach
 (`ndo_bpf` alone decides that); it is required for these devices to be
 valid `XDP_REDIRECT` *targets* and for correct capability reporting.

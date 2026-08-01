@@ -762,13 +762,18 @@ static int e1000e_xdp_xmit(struct net_device *dev, int n,
 	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK))
 		return -EINVAL;
 
-	/* Redirects arrive from other devices' NAPI with no device-state
-	 * check in the core; the ring is being torn down after that bit
-	 * is set. */
-	if (unlikely(test_bit(__E1000_DOWN, &adapter->state)))
-		return -ENETDOWN;
-
 	__netif_tx_lock_bh(nq);
+
+	/* Redirects arrive from other devices' NAPI with no device-state
+	 * check in the core.  The check must happen under the tx lock:
+	 * e1000e_down() sets the bit and then flushes concurrent callers
+	 * by taking this lock, so a caller that checked before the flush
+	 * cannot reach a ring that is being torn down. */
+	if (unlikely(test_bit(__E1000_DOWN, &adapter->state))) {
+		__netif_tx_unlock_bh(nq);
+		return -ENETDOWN;
+	}
+
 	for (i = 0; i < n; i++) {
 		err = e1000e_xdp_queue_one(adapter, frames[i], true);
 		if (err)
@@ -1454,7 +1459,12 @@ static bool e1000_clean_tx_irq(struct e1000_ring *tx_ring)
 					bytes_compl += buffer_info->skb->len;
 					pkts_compl++;
 				} else if (buffer_info->xdpf) {
-					bytes_compl += buffer_info->xdpf->len;
+					/* BQL was sent-accounted the padded
+					 * descriptor length, not xdpf->len;
+					 * credit the same value back or the
+					 * difference leaks from the DQL
+					 * in-flight budget forever. */
+					bytes_compl += buffer_info->length;
 					pkts_compl++;
 				}
 			}
@@ -1724,23 +1734,24 @@ static bool e1000_clean_jumbo_rx_irq(struct e1000_ring *rx_ring, int *work_done,
 {
 	struct e1000_adapter *adapter = rx_ring->adapter;
 	struct net_device *netdev = adapter->netdev;
-	struct bpf_prog *prog;
 	union e1000_rx_desc_extended *rx_desc, *next_rxd;
 	struct e1000_buffer *buffer_info, *next_buffer;
 	u32 length, staterr;
 	unsigned int i;
 	int cleaned_count = 0;
 	bool cleaned = false;
-	bool xdp_redirect = false;
 	unsigned int total_rx_bytes = 0, total_rx_packets = 0;
 	struct skb_shared_info *shinfo;
+
+	/* No XDP here: this cleaner chains multiple buffers per frame,
+	 * and XDP is fenced to single-buffer MTUs (e1000e_xdp() rejects
+	 * a program at jumbo MTU, e1000_change_mtu() rejects jumbo MTU
+	 * with a program attached). */
 
 	i = rx_ring->next_to_clean;
 	rx_desc = E1000_RX_DESC_EXT(*rx_ring, i);
 	staterr = le32_to_cpu(rx_desc->wb.upper.status_error);
 	buffer_info = &rx_ring->buffer_info[i];
-	rcu_read_lock();
-	prog = rcu_dereference(adapter->xdp_prog);
 
 	while (staterr & E1000_RXD_STAT_DD) {
 		struct sk_buff *skb;
@@ -1768,97 +1779,18 @@ static bool e1000_clean_jumbo_rx_irq(struct e1000_ring *rx_ring, int *work_done,
 		 * window. */
 		page_pool_dma_sync_for_cpu(rx_ring->page_pool,
 					   buffer_info->page, 0,
-					   PAGE_SIZE - E1000_RX_PAGE_OFFSET);
+					   adapter->rx_buffer_len);
 
 		length = le16_to_cpu(rx_desc->wb.upper.length);
 
-		/* Bound the descriptor length before any use; a corrupt
-		 * value would overflow the buffer layout. */
-		if (unlikely(length > PAGE_SIZE - E1000_RX_PAGE_OFFSET -
-			     SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))) {
+		/* Bound the descriptor length before any use; the HW
+		 * segment size is capped at rx_buffer_len (RCTL_SZ), so
+		 * anything larger is a corrupt descriptor. */
+		if (unlikely(length > adapter->rx_buffer_len)) {
 			netdev->stats.rx_length_errors++;
 			netdev->stats.rx_errors++;
 			buffer_info->skb = skb;
 			goto next_desc;
-		}
-
-		if (prog) {
-			unsigned int headroom = E1000_RX_PAGE_OFFSET;
-			struct sk_buff *xdp_skb;
-			struct xdp_buff xdp;
-			u32 act;
-
-			if (unlikely(!(staterr & E1000_RXD_STAT_EOP)))
-				adapter->flags2 |= FLAG2_IS_DISCARDING;
-
-			if (unlikely(rx_ring->rx_skb_top ||
-				     (adapter->flags2 & FLAG2_IS_DISCARDING))) {
-				if (rx_ring->rx_skb_top) {
-					dev_kfree_skb_irq(rx_ring->rx_skb_top);
-					rx_ring->rx_skb_top = NULL;
-				}
-				if (staterr & E1000_RXD_STAT_EOP)
-					adapter->flags2 &= ~FLAG2_IS_DISCARDING;
-				buffer_info->skb = skb;
-				goto next_desc;
-			}
-
-			xdp_init_buff(&xdp, PAGE_SIZE, &adapter->xdp_rxq);
-			xdp_prepare_buff(&xdp, page_address(buffer_info->page),
-					 E1000_RX_PAGE_OFFSET, length, false);
-
-			act = bpf_prog_run_xdp(prog, &xdp);
-			switch (act) {
-			case XDP_PASS:
-				length = xdp.data_end - xdp.data;
-				headroom = xdp.data - xdp.data_hard_start;
-				break;
-			case XDP_DROP:
-				xdp_return_buff(&xdp);
-				buffer_info->page = NULL;
-				buffer_info->skb = skb;
-				goto next_desc;
-			case XDP_TX:
-				if (e1000e_xdp_xmit_back(adapter, &xdp))
-					xdp_return_buff(&xdp);
-				buffer_info->page = NULL;
-				buffer_info->skb = skb;
-				goto next_desc;
-			case XDP_REDIRECT:
-				if (xdp_do_redirect(netdev, &xdp, prog))
-					xdp_return_buff(&xdp);
-				else
-					xdp_redirect = true;
-				buffer_info->page = NULL;
-				buffer_info->skb = skb;
-				goto next_desc;
-			default:
-				bpf_warn_invalid_xdp_action(netdev, prog, act);
-				fallthrough;
-			case XDP_ABORTED:
-				trace_xdp_exception(netdev, prog, act);
-				xdp_return_buff(&xdp);
-				buffer_info->page = NULL;
-				buffer_info->skb = skb;
-				goto next_desc;
-			}
-
-			xdp_skb = napi_build_skb(page_address(buffer_info->page),
-						 PAGE_SIZE);
-			if (unlikely(!xdp_skb)) {
-				xdp_return_buff(&xdp);
-				buffer_info->page = NULL;
-				buffer_info->skb = skb;
-				goto next_desc;
-			}
-
-			skb_reserve(xdp_skb, headroom);
-			skb_put(xdp_skb, length);
-			skb_mark_for_recycle(xdp_skb);
-
-			buffer_info->page = NULL;
-			buffer_info->skb = skb;
-			skb = xdp_skb;
 		}
 
 		/* errors is only valid for DD + EOP descriptors */
@@ -1971,9 +1903,6 @@ next_desc:
 
 		staterr = le32_to_cpu(rx_desc->wb.upper.status_error);
 	}
-	if (xdp_redirect)
-		xdp_do_flush();
-	rcu_read_unlock();
 	rx_ring->next_to_clean = i;
 
 	cleaned_count = e1000_desc_unused(rx_ring);
@@ -2379,8 +2308,9 @@ void e1000e_set_interrupt_capability(struct e1000_adapter *adapter)
 	case E1000E_INT_MODE_MSIX:
 		if (adapter->flags & FLAG_HAS_MSIX) {
 			adapter->num_vectors = 3; /* RxQ0, TxQ0 and other */
-			adapter->msix_entries = kzalloc_objs(struct msix_entry,
-							     adapter->num_vectors);
+			adapter->msix_entries = kcalloc(adapter->num_vectors,
+							sizeof(struct msix_entry),
+							GFP_KERNEL);
 			if (adapter->msix_entries) {
 				struct e1000_adapter *a = adapter;
 
@@ -2724,8 +2654,9 @@ int e1000e_setup_rx_resources(struct e1000_ring *rx_ring)
 
 	for (i = 0; i < rx_ring->count; i++) {
 		buffer_info = &rx_ring->buffer_info[i];
-		buffer_info->ps_pages = kzalloc_objs(struct e1000_ps_page,
-						     PS_PAGE_BUFFERS);
+		buffer_info->ps_pages = kcalloc(PS_PAGE_BUFFERS,
+						sizeof(struct e1000_ps_page),
+						GFP_KERNEL);
 		if (!buffer_info->ps_pages)
 			goto err_pages;
 	}
@@ -3816,6 +3747,15 @@ static int e1000e_xdp(struct net_device *dev, struct netdev_bpf *bpf)
 		if (bpf->prog && adapter->rx_ps_pages) {
 			NL_SET_ERR_MSG_MOD(bpf->extack,
 					   "XDP not supported with packet-split RX mode");
+			return -EOPNOTSUPP;
+		}
+
+		/* Mirror of the check in e1000_change_mtu(): above this
+		 * MTU the jumbo cleaner chains multiple buffers per frame,
+		 * which single-buffer XDP cannot handle. */
+		if (bpf->prog && dev->mtu > ETH_FRAME_LEN + ETH_FCS_LEN) {
+			NL_SET_ERR_MSG_MOD(bpf->extack,
+					   "XDP not supported at jumbo MTU (single-buffer frames only)");
 			return -EOPNOTSUPP;
 		}
 
@@ -6488,6 +6428,17 @@ static int e1000_change_mtu(struct net_device *netdev, int new_mtu)
 		return -EINVAL;
 	}
 
+	/* XDP runs on single-buffer frames only; above this MTU
+	 * e1000_configure_rx() selects the jumbo cleaner, which chains
+	 * multiple buffers per frame (no multi-buffer XDP support).  The
+	 * same limit is enforced on program attach in e1000e_xdp(). */
+	if (rtnl_dereference(adapter->xdp_prog) &&
+	    new_mtu > ETH_FRAME_LEN + ETH_FCS_LEN) {
+		e_err("MTU > %d not supported with an XDP program attached.\n",
+		      ETH_FRAME_LEN + ETH_FCS_LEN);
+		return -EINVAL;
+	}
+
 	while (test_and_set_bit(__E1000_RESETTING, &adapter->state))
 		usleep_range(1000, 1100);
 	/* e1000e_down -> e1000e_reset dependent on max_frame_size & mtu */
@@ -6509,10 +6460,14 @@ static int e1000_change_mtu(struct net_device *netdev, int new_mtu)
 	 * fragmented skbs
 	 */
 
-	if (max_frame <= 2048)
-		adapter->rx_buffer_len = 2048;
-	else
-		adapter->rx_buffer_len = 4096;
+	/* RX buffers are page_pool pages with E1000_RX_PAGE_OFFSET (256
+	 * bytes) of XDP headroom in an order-0 4K page, so RCTL_SZ_4096
+	 * would let the NIC DMA up to 256 bytes past the end of the page.
+	 * Cap the HW segment size at 2048: the jumbo cleaner chains as
+	 * many segments per frame as needed, so jumbo MTUs still work,
+	 * they just consume more descriptors per frame.
+	 */
+	adapter->rx_buffer_len = 2048;
 
 	/* adjust allocation if LPE protects us, and we aren't using SBP */
 	if (max_frame <= (VLAN_ETH_FRAME_LEN + ETH_FCS_LEN))
