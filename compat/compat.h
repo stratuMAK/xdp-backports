@@ -37,23 +37,6 @@
 #endif
 
 /* ────────────────────────────────────────────────────────────────────────────
- * Allocator helpers
- * ──────────────────────────────────────────────────────────────────────────── */
-
-/* kzalloc_objs() is not in any released kernel up to and including v6.19;
- * it is queued in mainline for a later release as
- * kzalloc_objs(TYPE, COUNT, ...) == __alloc_objs(kzalloc, gfp, TYPE, COUNT).
- * The fallback below matches that semantic (COUNT objects of TYPE, zeroed,
- * returning TYPE *).  Keyed off the macro, not the version, so it disables
- * itself the moment a kernel -- released or backported -- provides it.
- */
-#include <linux/slab.h>
-#ifndef kzalloc_objs
-#define kzalloc_objs(TYPE_OR_VAR, COUNT) \
-	((typeof(TYPE_OR_VAR) *)kcalloc((COUNT), sizeof(typeof(TYPE_OR_VAR)), GFP_KERNEL))
-#endif
-
-/* ────────────────────────────────────────────────────────────────────────────
  * Timer helpers
  * ──────────────────────────────────────────────────────────────────────────── */
 
@@ -68,6 +51,11 @@
 /* ────────────────────────────────────────────────────────────────────────────
  * NAPI helpers
  * ──────────────────────────────────────────────────────────────────────────── */
+
+/* The stubs below take struct napi_struct / struct net_device pointers;
+ * pull in their definitions instead of relying on every consumer to
+ * include <linux/netdevice.h> before this header. */
+#include <linux/netdevice.h>
 
 /* netif_napi_set_irq() was introduced in 6.8 to associate a NAPI instance
  * with a specific IRQ for affinity hinting.  It is a no-op on older kernels.
@@ -223,14 +211,26 @@ static inline long rgmii_clock(int speed)
 
 /* phy_disable_eee_mode() was introduced in 6.15 (as a static inline in
  * <linux/phy.h>, so redefining it here on 6.15+ is a hard error, not just a
- * warning) to clear a single EEE link mode from the PHY's advertised set.
+ * warning).  Upstream does two things: record the mode in
+ * eee_disabled_modes so nothing (including `ethtool --set-eee`) can
+ * re-enable it, and clear it from the current advertisement.  The
+ * fallbacks must cover both halves or the mode comes back the first time
+ * userspace touches the EEE configuration:
  *
- * On 6.3..6.14 manipulate advertising_eee directly: the member has been a
- * __ETHTOOL_DECLARE_LINK_MODE_MASK in struct phy_device since 6.3, so the
- * lower bound of this ladder is 6.3 and not 6.9 -- gating it at 6.9 turned
- * this into a silent no-op on 6.3..6.8, i.e. EEE stayed advertised.
+ * - 6.13..6.14: phy_set_eee_broken() exists (eee_broken_modes became a
+ *   linkmode bitmap in 6.13) and is what mainline drivers used before
+ *   phy_disable_eee_mode(); broken modes are masked out of every EEE
+ *   advertisement and rejected by ethtool.
  *
- * Before 6.3 advertising_eee does not exist; those kernels manage EEE
+ * - 6.3..6.12: eee_broken_modes is a u32 of MDIO_EEE_* cap1 bits and
+ *   cannot express e.g. 2500baseT, so clear the mode from supported_eee
+ *   instead: phy_ethtool_set_eee() validates requested advertisements
+ *   against supported_eee, which keeps the mode off for good.  Both
+ *   supported_eee and advertising_eee have been linkmode masks in
+ *   struct phy_device since 6.3 (gating at 6.9 turned this into a
+ *   silent no-op on 6.3..6.8, i.e. EEE stayed advertised).
+ *
+ * Before 6.3 neither member exists; those kernels manage EEE
  * differently, so a no-op is the only thing available.
  */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6,3,0)
@@ -239,11 +239,20 @@ static inline void phy_disable_eee_mode(struct phy_device *phydev,
 {
 	/* advertising_eee does not exist before 6.3; nothing to do */
 }
+#elif LINUX_VERSION_CODE < KERNEL_VERSION(6,13,0)
+#include <linux/phy.h>
+static inline void phy_disable_eee_mode(struct phy_device *phydev,
+					int link_mode)
+{
+	linkmode_clear_bit(link_mode, phydev->supported_eee);
+	linkmode_clear_bit(link_mode, phydev->advertising_eee);
+}
 #elif LINUX_VERSION_CODE < KERNEL_VERSION(6,15,0)
 #include <linux/phy.h>
 static inline void phy_disable_eee_mode(struct phy_device *phydev,
 					int link_mode)
 {
+	phy_set_eee_broken(phydev, link_mode);
 	linkmode_clear_bit(link_mode, phydev->advertising_eee);
 }
 #endif

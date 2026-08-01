@@ -16,7 +16,6 @@ neither shows up unless a build actually runs on that release.
 | Shim | Gate | First upstream | Verified in |
 |---|---|---|---|
 | `RUNTIME_PM_OPS` | `#ifndef` | ≤ 6.1 | `linux/pm.h` |
-| `kzalloc_objs` | `#ifndef` | not in ≤ 6.19 (mainline only) | `linux/slab.h` |
 | `timer_container_of` | `#ifndef` | 6.16 | `linux/timer.h` |
 | `netif_napi_set_irq` | `< 6.8` | 6.8 | `linux/netdevice.h` |
 | `netdev_sw_irq_coalesce_default_on` | `< 6.2` | 6.2 | `linux/netdevice.h` |
@@ -28,7 +27,9 @@ neither shows up unless a build actually runs on that release.
 | `diff_by_scaled_ppm`, `adjust_by_scaled_ppm` | `< 6.2` | 6.2 | `linux/ptp_clock_kernel.h` |
 | `rgmii_clock` | `< 6.14` | 6.14 | `linux/phy.h` |
 | `phy_disable_eee_mode` (upper) | `< 6.15` | 6.15, as a **static inline** | `linux/phy.h` |
-| `phy_disable_eee_mode` (lower, `advertising_eee`) | `< 6.3` | 6.3 | `linux/phy.h` |
+| `phy_disable_eee_mode` (6.13..6.14, `phy_set_eee_broken`) | `< 6.15` | 6.13 (`eee_broken_modes` became a linkmode bitmap) | `linux/phy.h` |
+| `phy_disable_eee_mode` (6.3..6.12, `supported_eee`/`advertising_eee`) | `< 6.13` | 6.3 (both members; the u32 `eee_broken_modes` of these kernels is cap1-only and cannot express 2500baseT, hence `supported_eee`) | `linux/phy.h` |
+| `phy_disable_eee_mode` (lower bound) | `< 6.3` | no-op: neither member exists before 6.3 | `linux/phy.h` |
 | `OOT_PCS_GET_STATE_NEG_MODE_ARG` | `≥ 6.14` | 6.14 | `linux/phylink.h` |
 | page_pool header split | `≥ 6.6` | 6.6 | `net/page_pool/helpers.h` |
 | `page_pool_dma_sync_for_cpu` | `< 6.10` | 6.10 | `net/page_pool/helpers.h` |
@@ -49,7 +50,7 @@ neither shows up unless a build actually runs on that release.
 
 | Shim | Gate | First upstream | Verified in |
 |---|---|---|---|
-| `oot_phydev_tx_lpi` (`phydev->enable_tx_lpi`) | `< 6.9` | 6.9 | `linux/phy.h` |
+| `oot_phydev_tx_lpi` (`phydev->enable_tx_lpi`) | `< 6.9` | 6.9; the `eee_enabled` fallback itself needs ≥ 6.3 (`#error` below that) | `linux/phy.h` |
 | `OOT_UNIMAC_MDIO_SET_CLK` (`unimac_mdio_pdata.clk`) | `< 6.9` | 6.9 | `linux/platform_data/mdio-bcm-unimac.h` |
 | `oot_net_dim` (`const struct dim_sample *`) | `< 6.13` | 6.13 | `linux/dim.h` |
 | `oot_fixed_phy_register` (irq param dropped) | `< 6.16` | 6.16 | `linux/phy_fixed.h` |
@@ -69,7 +70,7 @@ These are not in a compat header but are version gates all the same.
 | Site | Gate | First upstream | Verified in |
 |---|---|---|---|
 | macb: phylink MAC EEE (`mac_enable_tx_lpi`, `lpi_interfaces`, …) | `≥ 6.14` | 6.14 | `linux/phylink.h` |
-| e1000e: `.get_rxfh_fields`, `struct ethtool_rxfh_fields` | `≥ 6.17` | 6.17 | `linux/ethtool.h` |
+| e1000e: `.get_rxfh_fields`, `struct ethtool_rxfh_fields` | `≥ 6.17` | 6.17; `< 6.17` reports the same data through a `.get_rxnfc` (`ETHTOOL_GRXFH`) fallback | `linux/ethtool.h` |
 | e1000e: `ndo_hwtstamp_get`/`ndo_hwtstamp_set` | `≥ 6.6` | 6.6 (core dispatches from 6.6 too) | `linux/netdevice.h`, `net/core/dev_ioctl.c` |
 | e1000e: `ethtool_keee` EEE callbacks | `≥ 6.9` | 6.9 | `linux/ethtool.h` |
 | genet, r8169: `linux/unaligned.h` | `≥ 6.12` | 6.12 (was `asm/unaligned.h`) | header presence |
