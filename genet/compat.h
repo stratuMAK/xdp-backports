@@ -41,28 +41,74 @@
  * DIM (Dynamic Interrupt Moderation) helpers
  * ──────────────────────────────────────────────────────────────────────────── */
 
-/* net_dim() changed signature in 6.18: the end_sample parameter became a
+/* net_dim() changed signature in 6.13: the end_sample parameter became a
  * pointer (const struct dim_sample *) instead of being passed by value.
- * Wrap the call so the 6.18 calling convention compiles on older kernels.
+ * (dim.h at v6.12 still takes it by value; v6.13 takes the pointer.)
+ * Wrap the call so the new calling convention compiles on older kernels.
  */
 #include <linux/dim.h>
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,18,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,13,0)
 #define oot_net_dim(dim_ptr, sample_ptr)  net_dim((dim_ptr), *(sample_ptr))
 #else
 #define oot_net_dim(dim_ptr, sample_ptr)  net_dim((dim_ptr), (sample_ptr))
 #endif
 
 /* ────────────────────────────────────────────────────────────────────────────
+ * Legacy platform_data probe path
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/* <linux/platform_data/bcmgenet.h> was removed upstream in 6.19, once the
+ * last in-tree board files using the non-DT probe path were gone.  This
+ * driver still supports that path, so define the struct ourselves when the
+ * kernel no longer provides it.
+ *
+ * Detected with __has_include() rather than a version check: it is the
+ * header's presence that decides, and that survives both stable backports
+ * and vendor trees that keep the header longer than mainline did.  The
+ * definition mirrors the last upstream one (v6.18) field for field.
+ *
+ * On 6.19+ nothing can populate dev.platform_data with this any more, so the
+ * probe path is dead there -- it just still has to compile.
+ */
+#if defined(__has_include)
+#  if __has_include(<linux/platform_data/bcmgenet.h>)
+#    define OOT_HAVE_BCMGENET_PLATFORM_DATA_H 1
+#  endif
+#else
+#  define OOT_HAVE_BCMGENET_PLATFORM_DATA_H 1
+#endif
+
+#ifdef OOT_HAVE_BCMGENET_PLATFORM_DATA_H
+#include <linux/platform_data/bcmgenet.h>
+#else
+#include <linux/types.h>
+#include <linux/if_ether.h>
+#include <linux/phy.h>
+struct bcmgenet_platform_data {
+	bool		mdio_enabled;
+	phy_interface_t	phy_interface;
+	int		phy_address;
+	int		phy_speed;
+	int		phy_duplex;
+	u8		mac_address[ETH_ALEN];
+	int		genet_version;
+};
+#endif
+
+/* ────────────────────────────────────────────────────────────────────────────
  * Fixed PHY helpers
  * ──────────────────────────────────────────────────────────────────────────── */
 
-/* fixed_phy_register() lost its irq parameter in 6.18.
- * On older kernels pass PHY_POLL as irq to match the new behaviour.
+/* fixed_phy_register() lost its irq parameter in 6.16, where it also became
+ * fixed_phy_register(const struct fixed_phy_status *, struct device_node *).
+ * v6.15 still has the three-argument form taking a non-const status, hence
+ * the cast on the pre-6.16 path.  On older kernels pass PHY_POLL as irq to
+ * match the new behaviour.
  */
 #include <linux/phy_fixed.h>
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,18,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,16,0)
 #define oot_fixed_phy_register(status, np) \
 	fixed_phy_register(PHY_POLL, (struct fixed_phy_status *)(status), (np))
 #else

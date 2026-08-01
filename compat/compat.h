@@ -1,7 +1,21 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * Shared kernel version compatibility layer for out-of-tree network drivers.
- * Supports Linux 6.1 through 6.18+.
+ *
+ * Every version gate below was checked against the upstream tag that first
+ * carries the symbol (mainline tags v6.1..v6.19, plus the 6.1.y stable tree
+ * where a backport is relevant).  The introducing version named in each
+ * comment is the verified one -- do not change a gate without re-checking.
+ *
+ * Buildable range: 6.1.115 and up in the 6.1 series, then 6.4 through 6.19.
+ * Mainline 6.2 and 6.3 are out: they have no <net/netdev_queues.h> at all
+ * (it arrived in 6.4), which both this header and r8169 need.  6.1.y gets it
+ * from a stable backport landed between 6.1.112 and 6.1.115, which is why the
+ * 6.1 floor is a point release rather than the series.  Both series are EOL,
+ * so the gap is deliberate and permanent.
+ *
+ * See compat/version-gates.md for the per-symbol table and the verification
+ * method, and the README for which drivers are supported on which kernels.
  */
 #ifndef _OOT_COMPAT_H_
 #define _OOT_COMPAT_H_
@@ -12,11 +26,10 @@
  * PM helpers
  * ──────────────────────────────────────────────────────────────────────────── */
 
-/* RUNTIME_PM_OPS() was introduced in 6.3.  On 6.1/6.2 only
- * SET_RUNTIME_PM_OPS() is available; define the new macro as a thin
- * wrapper so the rest of the code can use the 6.3+ spelling unchanged.
- * Some vendor kernels (e.g. Debian 6.1.0-49) backport the macro, so
- * guard with #ifndef rather than a version check.
+/* RUNTIME_PM_OPS() has been in <linux/pm.h> since before 6.1 (verified at
+ * v6.1), so on every supported kernel this shim is inert -- it is kept only
+ * as a safety net for vendor kernels that predate or strip it.  #ifndef
+ * rather than a version check because it is a macro.
  */
 #ifndef RUNTIME_PM_OPS
 #define RUNTIME_PM_OPS(suspend_fn, resume_fn, idle_fn) \
@@ -27,10 +40,12 @@
  * Allocator helpers
  * ──────────────────────────────────────────────────────────────────────────── */
 
-/* kzalloc_objs() was introduced in 6.18.  Provide a simple fallback
- * using kcalloc() for older kernels.  It has since been backported into
- * stable series (6.12.100 has it), so key off the macro rather than the
- * version -- same reasoning as RUNTIME_PM_OPS above.
+/* kzalloc_objs() is not in any released kernel up to and including v6.19;
+ * it is queued in mainline for a later release as
+ * kzalloc_objs(TYPE, COUNT, ...) == __alloc_objs(kzalloc, gfp, TYPE, COUNT).
+ * The fallback below matches that semantic (COUNT objects of TYPE, zeroed,
+ * returning TYPE *).  Keyed off the macro, not the version, so it disables
+ * itself the moment a kernel -- released or backported -- provides it.
  */
 #include <linux/slab.h>
 #ifndef kzalloc_objs
@@ -42,7 +57,7 @@
  * Timer helpers
  * ──────────────────────────────────────────────────────────────────────────── */
 
-/* timer_container_of() was introduced in 6.12 as a replacement for
+/* timer_container_of() was introduced in 6.16 as a replacement for
  * from_timer().  It is a macro so #ifndef is safe.
  */
 #ifndef timer_container_of
@@ -54,19 +69,19 @@
  * NAPI helpers
  * ──────────────────────────────────────────────────────────────────────────── */
 
-/* netif_napi_set_irq() was introduced in 6.5 to associate a NAPI instance
+/* netif_napi_set_irq() was introduced in 6.8 to associate a NAPI instance
  * with a specific IRQ for affinity hinting.  It is a no-op on older kernels.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,5,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,8,0)
 static inline void netif_napi_set_irq(struct napi_struct *napi, int irq) {}
 #endif
 
-/* netdev_sw_irq_coalesce_default_on() was introduced in 6.5.  Reimplement it
+/* netdev_sw_irq_coalesce_default_on() was introduced in 6.2.  Reimplement it
  * for older kernels: gro_flush_timeout and napi_defer_hard_irqs have been
  * net_device members since well before 6.1.  Upstream deliberately skips the
  * defaults on PREEMPT_RT, so mirror that.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,5,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,2,0)
 #include <linux/netdevice.h>
 static inline void netdev_sw_irq_coalesce_default_on(struct net_device *dev)
 {
@@ -80,9 +95,10 @@ static inline void netdev_sw_irq_coalesce_default_on(struct net_device *dev)
 #endif
 
 /* netif_queue_set_napi() and the netdev_queue_type enum were introduced in
- * 6.6.  Provide empty stubs on older kernels.
+ * 6.8 (verified: neither is in netdevice.h, netdev_queues.h or
+ * netdev_rx_queue.h at v6.6/v6.7).  Provide empty stubs on older kernels.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,6,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,8,0)
 enum netdev_queue_type {
 	NETDEV_QUEUE_TYPE_RX,
 	NETDEV_QUEUE_TYPE_TX,
@@ -97,30 +113,42 @@ static inline void netif_queue_set_napi(struct net_device *dev,
  * Ethtool / hwtstamp helpers
  * ──────────────────────────────────────────────────────────────────────────── */
 
-/* struct kernel_ethtool_ts_info was split out from struct ethtool_ts_info
- * in 6.8.  On older kernels the ethtool_ops callback takes the plain
- * ethtool_ts_info, so alias the new name to the old one.
+/* struct kernel_ethtool_ts_info was split out from struct ethtool_ts_info in
+ * 6.11 (NOT 6.8 -- ethtool.h at v6.8/v6.9/v6.10 has no such struct).  Before
+ * that the ethtool_ops .get_ts_info callback takes the plain ethtool_ts_info,
+ * so alias the new name to the old one.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,8,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,11,0)
 #define kernel_ethtool_ts_info ethtool_ts_info
-/* struct kernel_hwtstamp_config was introduced in 6.8.  On older kernels
- * hardware timestamping is configured via struct hwtstamp_config through
- * ndo_eth_ioctl; alias the new type to the old one.  Only tx_type and
- * rx_filter are accessed so the layout difference is safe.
+#endif
+
+/* struct kernel_hwtstamp_config was introduced in 6.4, together with
+ * <linux/net_tstamp.h> itself (that header does not exist before 6.4; the
+ * uapi one, which defines struct hwtstamp_config, does).  Before 6.4 hardware
+ * timestamping is configured via struct hwtstamp_config through ndo_eth_ioctl,
+ * so alias the new type to the old one.  Only tx_type and rx_filter are
+ * accessed, so the layout difference is safe.
+ *
+ * Gated separately from kernel_ethtool_ts_info above: the two structs landed
+ * in different releases and sharing one #if breaks 6.4..6.10 (the macro would
+ * rename the kernel's own struct out from under it).
  */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,4,0)
+#include <linux/net_tstamp.h>
 #define kernel_hwtstamp_config hwtstamp_config
 #endif
 
-/* ethtool_puts() was introduced in 6.9 as a fixed-width string copy helper.
- * On older kernels forward to ethtool_sprintf(), which has the same effect.
+/* ethtool_puts() was introduced in 6.8 as a fixed-width string copy helper
+ * (an extern declaration in <linux/ethtool.h> as of v6.8; it is not a 6.8.y
+ * stable backport).  On older kernels forward to ethtool_sprintf(), which has
+ * the same effect and is still present in current kernels.
  *
- * Do NOT define a shim under the kernel's own name here: 6.8.y stable
- * backported ethtool_puts(), so a static definition collides with the real
- * declaration on those kernels.  Drivers call oot_ethtool_puts(), which is
- * safe either way.
+ * Do NOT define a shim under the kernel's own name: a static definition would
+ * collide with the real declaration wherever it exists, including on kernels
+ * that backport it.  Drivers call oot_ethtool_puts(), which is safe either way.
  */
 #include <linux/ethtool.h>
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,9,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,8,0)
 static inline void oot_ethtool_puts(u8 **data, const char *str)
 {
 	ethtool_sprintf(data, "%s", str);
@@ -173,10 +201,10 @@ static inline u64 adjust_by_scaled_ppm(u64 base, long scaled_ppm)
  * PHY / EEE helpers
  * ──────────────────────────────────────────────────────────────────────────── */
 
-/* rgmii_clock() was introduced in 6.13 to map link speed to RGMII clock
+/* rgmii_clock() was introduced in 6.14 to map link speed to RGMII clock
  * rates.  Provide an equivalent for older kernels.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,13,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,14,0)
 #include <linux/phy.h>
 static inline long rgmii_clock(int speed)
 {
@@ -193,18 +221,25 @@ static inline long rgmii_clock(int speed)
 }
 #endif
 
-/* phy_disable_eee_mode() was introduced in 6.18 to clear a single EEE link
- * mode from the PHY's advertised set.  On 6.9..6.17 manipulate
- * advertising_eee directly.  On < 6.9 advertising_eee doesn't exist;
- * provide a no-op since those kernels manage EEE differently.
+/* phy_disable_eee_mode() was introduced in 6.15 (as a static inline in
+ * <linux/phy.h>, so redefining it here on 6.15+ is a hard error, not just a
+ * warning) to clear a single EEE link mode from the PHY's advertised set.
+ *
+ * On 6.3..6.14 manipulate advertising_eee directly: the member has been a
+ * __ETHTOOL_DECLARE_LINK_MODE_MASK in struct phy_device since 6.3, so the
+ * lower bound of this ladder is 6.3 and not 6.9 -- gating it at 6.9 turned
+ * this into a silent no-op on 6.3..6.8, i.e. EEE stayed advertised.
+ *
+ * Before 6.3 advertising_eee does not exist; those kernels manage EEE
+ * differently, so a no-op is the only thing available.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,9,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,3,0)
 static inline void phy_disable_eee_mode(struct phy_device *phydev,
 					int link_mode)
 {
-	/* advertising_eee does not exist before 6.9; nothing to do */
+	/* advertising_eee does not exist before 6.3; nothing to do */
 }
-#elif LINUX_VERSION_CODE < KERNEL_VERSION(6,18,0)
+#elif LINUX_VERSION_CODE < KERNEL_VERSION(6,15,0)
 #include <linux/phy.h>
 static inline void phy_disable_eee_mode(struct phy_device *phydev,
 					int link_mode)
@@ -214,14 +249,15 @@ static inline void phy_disable_eee_mode(struct phy_device *phydev,
 #endif
 
 /* ────────────────────────────────────────────────────────────────────────────
- * Phylink helpers (6.13+ API changes)
+ * Phylink helpers (6.14+ API changes)
  * ──────────────────────────────────────────────────────────────────────────── */
 
-/* pcs_get_state() gained an 'unsigned int neg_mode' parameter in 6.13.
- * Use these macros in function signatures and ops tables so the same
- * source compiles on both old and new kernels.
+/* pcs_get_state() gained an 'unsigned int neg_mode' parameter in 6.14
+ * (phylink.h at v6.13 still has the four-argument form).  Use these macros in
+ * function signatures and ops tables so the same source compiles on both old
+ * and new kernels.
  */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,13,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)
 #define OOT_PCS_GET_STATE_NEG_MODE_ARG	unsigned int neg_mode,
 #else
 #define OOT_PCS_GET_STATE_NEG_MODE_ARG
@@ -239,9 +275,8 @@ static inline void phy_disable_eee_mode(struct phy_device *phydev,
  * (and thereby uapi/linux/bpf.h) which defines XDP_PACKET_HEADROOM.  The old
  * net/page_pool.h does not, so provide the fallback define here.
  *
- * Note: page_pool_dma_sync_for_cpu() and page_pool_params.{napi,netdev} were
- * added later (not in all 6.6 RT/stable builds); those are guarded separately
- * below at 6.7.
+ * Note: page_pool_dma_sync_for_cpu() (6.10) and page_pool_params.netdev (6.8)
+ * were added later; those are guarded separately below.
  */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,6,0)
 #include <net/page_pool/helpers.h>
@@ -252,17 +287,17 @@ static inline void phy_disable_eee_mode(struct phy_device *phydev,
 #endif
 #endif
 
-/* page_pool_dma_sync_for_cpu() was introduced in Linux 6.7 (not present in
- * all 6.6 stable/RT builds).  Provide an equivalent implementation on older
- * kernels using dma_sync_single_range_for_cpu() directly.
+/* page_pool_dma_sync_for_cpu() was introduced in Linux 6.10 (page_pool/
+ * helpers.h at v6.7/v6.8/v6.9 does not have it).  Provide an equivalent
+ * implementation on older kernels using dma_sync_single_range_for_cpu().
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,7,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,10,0)
 #include <linux/dma-mapping.h>
 static inline void page_pool_dma_sync_for_cpu(const struct page_pool *pool,
 					      const struct page *page,
 					      u32 offset, u32 dma_sync_size)
 {
-	/* Match the >= 6.7 in-kernel helper, which adds pool->p.offset to
+	/* Match the >= 6.10 in-kernel helper, which adds pool->p.offset to
 	 * the caller-supplied offset. */
 	dma_sync_single_range_for_cpu(pool->p.dev,
 				      page_pool_get_dma_addr((struct page *)page),
@@ -285,19 +320,34 @@ static inline void page_pool_dma_sync_for_cpu(const struct page_pool *pool,
 #define OOT_SET_XDP_FEATURES(dev, feats) do { } while (0)
 #endif
 
-/* struct page_pool_params gained 'napi', 'netdev' and 'queue_idx' members in
- * Linux 6.7 (not reliably present in all 6.6 stable/RT builds).
- * Guard these initializers on older kernels where the fields do not exist.
+/* struct page_pool_params.napi appeared in Linux 6.4 (in the pre-split
+ * net/page_pool.h; v6.3 does not have it) and .netdev in Linux 6.8 (the
+ * page_pool_params_slow group; v6.6 and v6.7 have neither).  They are gated
+ * separately because they landed four releases apart -- gating both at 6.7
+ * dropped the NAPI association on 6.4..6.6 and broke the build on 6.7, where
+ * .netdev does not exist yet.
+ *
+ * There is no 'queue_idx' member in any of these releases; the earlier
+ * comment naming one was wrong and nothing here ever set it.
+ *
+ * Setting .napi as far back as 6.4 is safe, not just legal: page_pool_destroy()
+ * has called page_pool_unlink_napi() internally since 6.4, so the pool/NAPI
+ * lifetime is handled by the core on every kernel where the member exists, and
+ * all four drivers here tear down with a plain page_pool_destroy().
  *
  * OOT_PAGE_POOL_NAPI_INIT expands to a designated-initializer fragment
  * (including the trailing comma) so it can be used inside a compound literal.
  */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,7,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,4,0)
 #define OOT_PAGE_POOL_NAPI_INIT(napi_ptr)	.napi = (napi_ptr),
+#else
+#define OOT_PAGE_POOL_NAPI_INIT(napi_ptr)
+#endif
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0)
 #define OOT_PAGE_POOL_SET_NETDEV(params, dev)	\
 	do { (params)->netdev = (dev); } while (0)
 #else
-#define OOT_PAGE_POOL_NAPI_INIT(napi_ptr)
 #define OOT_PAGE_POOL_SET_NETDEV(params, dev)	do { } while (0)
 #endif
 
@@ -363,12 +413,23 @@ static inline bool enable_work(struct work_struct *work)
  * netdev queue helpers
  * ──────────────────────────────────────────────────────────────────────────── */
 
-/* netif_subqueue_completed_wake() was introduced in 6.6.  Express it with
- * the pieces netdev_queues.h already provides on 6.1: account the completed
+/* netif_subqueue_completed_wake() was introduced in 6.4, not 6.6.  Express it
+ * with the pieces netdev_queues.h already provides: account the completed
  * packets, then wake the queue if enough descriptors are free again.
+ *
+ * The #ifndef is the load-bearing part, and the version check only avoids
+ * pulling in the definition where it cannot be needed.  LINUX_VERSION_CODE
+ * structurally cannot see stable backports, and this header is exactly the
+ * kind that gets one: 6.1.y grew <net/netdev_queues.h> itself somewhere
+ * between 6.1.112 and 6.1.115.  (That backport does *not* include this macro
+ * -- checked through 6.1.180 -- but the next one might.)
+ *
+ * Consequence for 6.1: kernels older than 6.1.115 have no netdev_queues.h at
+ * all and cannot build this, which is why 6.1.115 is the documented floor.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,6,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,4,0)
 #include <net/netdev_queues.h>
+#ifndef netif_subqueue_completed_wake
 #define netif_subqueue_completed_wake(dev, idx, pkts, bytes, get_desc, start_thrs) \
 	do {								\
 		struct netdev_queue *_txq;				\
@@ -380,12 +441,43 @@ static inline bool enable_work(struct work_struct *work)
 		}							\
 	} while (0)
 #endif
+#endif
+
+/* net_device.pcpu_stat_type (and the NETDEV_PCPU_STAT_* enum) was introduced
+ * in 6.7.  Setting it to NETDEV_PCPU_STAT_TSTATS makes register_netdev()
+ * allocate dev->tstats and unregister free them.  Before 6.7 the driver owns
+ * that allocation; upstream r8169 did it with devm_netdev_alloc_pcpu_stats(),
+ * which has been available since well before 6.1, so mirror that.
+ *
+ * Evaluates to 0 on success and -ENOMEM if the pre-6.7 allocation fails.
+ * Must be called before register_netdev(), like the assignment it replaces.
+ *
+ * The member reached 6.1.y and 6.6.y through stable backports, so on those
+ * kernels this takes the fallback path even though the core would have
+ * handled it.  That is safe -- the driver-owned allocation is exactly what
+ * the core would have made, and the core does not touch dev->tstats unless
+ * pcpu_stat_type is set -- but it does mean the two paths are not selected
+ * strictly by capability.  A struct member cannot be probed with #ifndef.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,7,0)
+#define OOT_SET_PCPU_TSTATS(dev, parent)				\
+	({ (dev)->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS; 0; })
+#else
+#define OOT_SET_PCPU_TSTATS(dev, parent)				\
+	({								\
+		(dev)->tstats = devm_netdev_alloc_pcpu_stats(		\
+					(parent), struct pcpu_sw_netstats); \
+		(dev)->tstats ? 0 : -ENOMEM;				\
+	})
+#endif
 
 /* net_device.wol_enabled moved into the separately allocated
- * net_device.ethtool state struct in 6.10.  Drivers use this accessor so
- * the field is reachable on both layouts.
+ * net_device.ethtool state struct (struct ethtool_netdev_state) in 6.11.
+ * v6.10 still has the plain net_device.wol_enabled member; neither
+ * dev->ethtool nor struct ethtool_netdev_state exists before 6.11.  Drivers
+ * use this accessor so the field is reachable on both layouts.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,10,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,11,0)
 #define oot_netdev_wol_enabled(dev)	((dev)->wol_enabled)
 #else
 #define oot_netdev_wol_enabled(dev)	((dev)->ethtool->wol_enabled)
@@ -395,7 +487,8 @@ static inline bool enable_work(struct work_struct *work)
  * PCI helpers
  * ──────────────────────────────────────────────────────────────────────────── */
 
-/* PCI_IRQ_INTX was named PCI_IRQ_LEGACY before 6.8.  It is a macro, so
+/* PCI_IRQ_INTX was named PCI_IRQ_LEGACY before 6.8 (verified: v6.7 has only
+ * PCI_IRQ_LEGACY, v6.8 has PCI_IRQ_INTX).  It is a macro, so
  * #ifndef also covers kernels that backported the new spelling -- but only
  * if linux/pci.h has already been read, otherwise this defines the fallback
  * and the kernel header then redefines it.
@@ -405,11 +498,12 @@ static inline bool enable_work(struct work_struct *work)
 #define PCI_IRQ_INTX	PCI_IRQ_LEGACY
 #endif
 
-/* pcim_iomap_region() was introduced in 6.11 as a single-BAR replacement for
- * pcim_iomap_regions() + pcim_iomap_table().  Build it from those on older
- * kernels; both return the same managed mapping.
+/* pcim_iomap_region() was introduced in 6.12 as a single-BAR replacement for
+ * pcim_iomap_regions() + pcim_iomap_table() (pci.h at v6.11 has neither the
+ * function nor a declaration).  Build it from those on older kernels; both
+ * return the same managed mapping.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,11,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,12,0)
 #include <linux/pci.h>
 static inline void __iomem *pcim_iomap_region(struct pci_dev *pdev, int bar,
 					      const char *name)

@@ -5,9 +5,11 @@
 #
 # Usage: scripts/prepare-kernel.sh <version> <arch> <destdir> [tarball-cache]
 #
-#   version  mainline release, e.g. 6.1, 6.6, 6.12, 6.18 (the .0 release of a
-#            series is the oldest point in it, so it is the strictest compat
-#            target)
+#   version  any kernel.org release, e.g. 6.7, 6.12.100, 6.1.180. Prefer the
+#            point release you actually deploy: stable backports move APIs
+#            into a series after its .0, so the .0 release is not the compat
+#            target the matrix cares about (e1000e builds on 6.1.180 but not
+#            on 6.1.0)
 #   arch     x86_64 | arm64
 #   destdir  where the extracted tree ends up (destdir/linux-<version>)
 #

@@ -2096,7 +2096,11 @@ static void e1000_get_strings(struct net_device __always_unused *netdev,
 	}
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)
+/* struct ethtool_rxfh_fields and the .get_rxfh_fields op were introduced in
+ * 6.17 (ethtool.h at v6.14/v6.15/v6.16 has neither); before that the same
+ * information is reported through .get_rxnfc.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,17,0)
 static int e1000_get_rxfh_fields(struct net_device *netdev,
 				 struct ethtool_rxfh_fields *info)
 {
@@ -2139,7 +2143,7 @@ static int e1000_get_rxfh_fields(struct net_device *netdev,
 	}
 	return 0;
 }
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,17,0) */
 
 /* struct ethtool_keee (with linkmode bitmask fields) was introduced in 6.9,
  * together with the linkmode-based mii_eee_cap1_mod_linkmode_t().  On older
@@ -2509,7 +2513,7 @@ static const struct ethtool_ops e1000_ethtool_ops = {
 	.get_sset_count		= e1000e_get_sset_count,
 	.get_coalesce		= e1000_get_coalesce,
 	.set_coalesce		= e1000_set_coalesce,
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,17,0)
 	.get_rxfh_fields	= e1000_get_rxfh_fields,
 #endif
 	.get_ts_info		= e1000e_get_ts_info,

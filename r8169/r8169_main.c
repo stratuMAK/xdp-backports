@@ -5889,7 +5889,9 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 				  NETDEV_XDP_ACT_REDIRECT |
 				  NETDEV_XDP_ACT_NDO_XMIT);
 
-	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+	rc = OOT_SET_PCPU_TSTATS(dev, &pdev->dev);
+	if (rc)
+		return rc;
 
 	netdev_sw_irq_coalesce_default_on(dev);
 

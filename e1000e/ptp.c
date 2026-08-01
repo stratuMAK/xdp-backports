@@ -124,7 +124,7 @@ static int e1000e_phc_get_syncdevicetime(ktime_t *device,
 	sys_cycles = er32(PLTSTMPH);
 	sys_cycles <<= 32;
 	sys_cycles |= er32(PLTSTMPL);
-#ifdef E1000E_SYSVAL_USES_CS_PTR
+#ifdef E1000E_SYSVAL_VIA_CONVERT_ART
 	*system = convert_art_to_tsc(sys_cycles);
 #else
 	system->cycles = sys_cycles;

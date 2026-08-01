@@ -6589,26 +6589,45 @@ static int e1000e_hwtstamp_get(struct net_device *netdev,
 	return 0;
 }
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,8,0)
-/* On kernels older than 6.8 there are no ndo_hwtstamp_get/set ops;
- * hardware timestamping is configured through ndo_eth_ioctl instead.
- * e1000e_hwtstamp_{get,set} still work because kernel_hwtstamp_config
- * is aliased to hwtstamp_config in compat.h.
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,6,0)
+/* net_device_ops gained ndo_hwtstamp_get/ndo_hwtstamp_set in 6.6 (not 6.8),
+ * and net/core/dev_ioctl.c dispatches to them from 6.6 as well, falling back
+ * to dev_eth_ioctl() only when the op is NULL.  Before 6.6, hardware
+ * timestamping is configured through ndo_eth_ioctl.
+ *
+ * struct kernel_hwtstamp_config exists from 6.4 on and is a *distinct* type
+ * from the uapi struct hwtstamp_config that travels through ifr_data, so the
+ * two are converted field by field here.  Relying on compat.h to alias them
+ * would be wrong: that alias only legitimately covers < 6.4, and stretching
+ * it to 6.8 was what let this ioctl path compile by accident.
+ *
+ * On < 6.4 the alias is in effect and the two struct tags name the same type;
+ * the field copies below are still correct in that case.
  */
 static int e1000e_hwtstamp_ioctl(struct net_device *netdev, struct ifreq *ifr,
 				 int cmd)
 {
-	struct hwtstamp_config cfg;
+	struct kernel_hwtstamp_config kcfg = {};
+	struct hwtstamp_config ucfg;
+	int ret;
 
 	if (cmd == SIOCSHWTSTAMP) {
-		if (copy_from_user(&cfg, ifr->ifr_data, sizeof(cfg)))
+		if (copy_from_user(&ucfg, ifr->ifr_data, sizeof(ucfg)))
 			return -EFAULT;
-		return e1000e_hwtstamp_set(netdev, &cfg, NULL);
+		kcfg.flags = ucfg.flags;
+		kcfg.tx_type = ucfg.tx_type;
+		kcfg.rx_filter = ucfg.rx_filter;
+		return e1000e_hwtstamp_set(netdev, &kcfg, NULL);
 	}
 	/* SIOCGHWTSTAMP */
-	if (e1000e_hwtstamp_get(netdev, &cfg))
-		return -EINVAL;
-	if (copy_to_user(ifr->ifr_data, &cfg, sizeof(cfg)))
+	ret = e1000e_hwtstamp_get(netdev, &kcfg);
+	if (ret)
+		return ret;
+	memset(&ucfg, 0, sizeof(ucfg));
+	ucfg.flags = kcfg.flags;
+	ucfg.tx_type = kcfg.tx_type;
+	ucfg.rx_filter = kcfg.rx_filter;
+	if (copy_to_user(ifr->ifr_data, &ucfg, sizeof(ucfg)))
 		return -EFAULT;
 	return 0;
 }
@@ -6619,7 +6638,7 @@ static int e1000_ioctl(struct net_device *netdev, struct ifreq *ifr, int cmd)
 	struct e1000_adapter *adapter = netdev_priv(netdev);
 	struct mii_ioctl_data *data = if_mii(ifr);
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,8,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,6,0)
 	if (cmd == SIOCSHWTSTAMP || cmd == SIOCGHWTSTAMP)
 		return e1000e_hwtstamp_ioctl(netdev, ifr, cmd);
 #endif
@@ -7814,7 +7833,7 @@ static const struct net_device_ops e1000e_netdev_ops = {
 	.ndo_features_check	= passthru_features_check,
 	.ndo_bpf		= e1000e_xdp,
 	.ndo_xdp_xmit		= e1000e_xdp_xmit,
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,6,0)
 	.ndo_hwtstamp_get	= e1000e_hwtstamp_get,
 	.ndo_hwtstamp_set	= e1000e_hwtstamp_set,
 #endif

@@ -35,7 +35,9 @@
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/phy.h>
-#include <linux/platform_data/bcmgenet.h>
+/* struct bcmgenet_platform_data comes from compat.h (via bcmgenet.h): the
+ * upstream header is gone in 6.19.
+ */
 
 #include <linux/version.h>
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6,12,0)

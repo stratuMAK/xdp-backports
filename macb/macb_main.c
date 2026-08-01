@@ -716,7 +716,12 @@ static void macb_tx_lpi_wake(struct macb *bp)
 	udelay(50);
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,13,0)
+/* phylink's MAC-side EEE offload -- phylink_mac_ops.mac_{enable,disable}_tx_lpi
+ * and phylink_config.{lpi_interfaces,lpi_capabilities,lpi_timer_default,
+ * eee_enabled_default} -- was introduced in 6.14.  phylink.h at v6.13 has none
+ * of it, so this must not be gated at 6.13.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)
 static void macb_mac_disable_tx_lpi(struct phylink_config *config)
 {
 	struct net_device *ndev = to_net_dev(config->dev);
@@ -1007,7 +1012,7 @@ static const struct phylink_mac_ops macb_phylink_ops = {
 	.mac_config = macb_mac_config,
 	.mac_link_down = macb_mac_link_down,
 	.mac_link_up = macb_mac_link_up,
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,13,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)
 	.mac_disable_tx_lpi = macb_mac_disable_tx_lpi,
 	.mac_enable_tx_lpi = macb_mac_enable_tx_lpi,
 #endif
@@ -1108,7 +1113,7 @@ static int macb_mii_probe(struct net_device *dev)
 
 	/* Configure EEE LPI if supported */
 	if (bp->caps & MACB_CAPS_EEE) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,13,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)
 		__set_bit(PHY_INTERFACE_MODE_MII,
 			  bp->phylink_config.lpi_interfaces);
 		__set_bit(PHY_INTERFACE_MODE_GMII,

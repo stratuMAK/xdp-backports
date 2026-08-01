@@ -41,7 +41,9 @@ there would need substantial backporting for no practical gain.
 
 Note that a *stable point release* matters, not just the series: `e1000e`
 builds on 6.1.180 and on Debian's `6.1.0-rt-amd64` but not on a vanilla
-6.1.0, because APIs it needs reached 6.1.y through stable backports.
+6.1.0, because APIs it needs reached 6.1.y through stable backports. The
+sharpest of these is `<net/netdev_queues.h>`, which 6.1.y only gained
+between 6.1.112 and 6.1.115 — that is the effective floor for the 6.1 series.
 
 ## Features
 
@@ -49,8 +51,15 @@ builds on 6.1.180 and on Debian's `6.1.0-rt-amd64` but not on a vanilla
 - **XDP core** — `.ndo_bpf` program attach/detach, RX verdict handling
   (`XDP_PASS`, `XDP_DROP`, `XDP_TX`, `XDP_REDIRECT`, `XDP_ABORTED`).
 - **XDP redirect** — `.ndo_xdp_xmit` for cross-device forwarding.
-- **Compat layer** — builds against kernel headers from Linux 6.1 (6.12 for
-  `macb`/`genet`) through 6.18+, including PREEMPT_RT variants.
+- **Compat layer** — builds against kernel headers from Linux 6.1.115 and from
+  6.4 through 6.19 (6.12+ for `macb`/`genet`), including PREEMPT_RT variants.
+  The 6.2/6.3 gap is deliberate: those series never got `<net/netdev_queues.h>`
+  and are EOL. Every
+  version gate is verified against the upstream tag that first carries the
+  symbol — see [`compat/version-gates.md`](compat/version-gates.md) for the
+  full table — and the kernels listed under
+  [Continuous Integration](#continuous-integration) are additionally
+  build-tested.
 
 ## Build
 
