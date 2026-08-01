@@ -16,9 +16,13 @@
 /* phy_support_eee() now lives in ../compat/compat.h -- r8169 needs it too. */
 
 /* phydev->enable_tx_lpi was introduced in 6.9 (EEE rework).  On older
- * kernels use eee_enabled which served the same purpose.
+ * kernels use eee_enabled, which served the same purpose -- but that
+ * field itself only exists from 6.3 (phylib EEE state rework), so the
+ * fallback cannot claim anything below that.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,9,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,3,0)
+#error "genet compat requires kernel >= 6.3 (no phydev EEE state before that)"
+#elif LINUX_VERSION_CODE < KERNEL_VERSION(6,9,0)
 #define oot_phydev_tx_lpi(phydev)  ((phydev)->eee_enabled)
 #else
 #define oot_phydev_tx_lpi(phydev)  ((phydev)->enable_tx_lpi)

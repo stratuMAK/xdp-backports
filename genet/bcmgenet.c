@@ -1182,16 +1182,16 @@ static const struct bcmgenet_stats bcmgenet_gstrings_stats[] = {
 
 #define BCMGENET_STATS64_ADD(stats, m, v) \
 	do { \
-		u64_stats_update_begin(&stats->syncp); \
-		u64_stats_add(&stats->m, v); \
-		u64_stats_update_end(&stats->syncp); \
+		u64_stats_update_begin(&(stats)->syncp); \
+		u64_stats_add(&(stats)->m, v); \
+		u64_stats_update_end(&(stats)->syncp); \
 	} while (0)
 
 #define BCMGENET_STATS64_INC(stats, m) \
 	do { \
-		u64_stats_update_begin(&stats->syncp); \
-		u64_stats_inc(&stats->m); \
-		u64_stats_update_end(&stats->syncp); \
+		u64_stats_update_begin(&(stats)->syncp); \
+		u64_stats_inc(&(stats)->m); \
+		u64_stats_update_end(&(stats)->syncp); \
 	} while (0)
 
 static void bcmgenet_get_drvinfo(struct net_device *dev,
@@ -1868,7 +1868,7 @@ static inline void bcmgenet_tx_ring_int_disable(struct bcmgenet_tx_ring *ring)
  * skb is freed.  The skb should be freed by the caller if necessary.
  */
 static struct sk_buff *bcmgenet_free_tx_cb(struct device *dev,
-					   struct enet_cb *cb)
+					   struct enet_cb *cb, bool in_napi)
 {
 	struct sk_buff *skb;
 
@@ -1884,8 +1884,15 @@ static struct sk_buff *bcmgenet_free_tx_cb(struct device *dev,
 					 DMA_TO_DEVICE);
 		}
 		dma_unmap_addr_set(cb, dma_addr, 0);
-		if (xdpf)
-			xdp_return_frame_rx_napi(xdpf);
+		if (xdpf) {
+			/* Direct page_pool recycling is only legal from the
+			 * pool's own NAPI context (close/suspend reclaim runs
+			 * in process context). */
+			if (in_napi)
+				xdp_return_frame_rx_napi(xdpf);
+			else
+				xdp_return_frame(xdpf);
+		}
 		return NULL;
 	}
 
@@ -1919,7 +1926,8 @@ static struct sk_buff *bcmgenet_free_tx_cb(struct device *dev,
 
 /* Unlocked version of the reclaim routine */
 static unsigned int __bcmgenet_tx_reclaim(struct net_device *dev,
-					  struct bcmgenet_tx_ring *ring)
+					  struct bcmgenet_tx_ring *ring,
+					  bool in_napi)
 {
 	struct bcmgenet_tx_stats64 *stats = &ring->stats64;
 	struct bcmgenet_priv *priv = netdev_priv(dev);
@@ -1945,7 +1953,8 @@ static unsigned int __bcmgenet_tx_reclaim(struct net_device *dev,
 	/* Reclaim transmitted buffers */
 	while (txbds_processed < txbds_ready) {
 		skb = bcmgenet_free_tx_cb(&priv->pdev->dev,
-					  &priv->tx_cbs[ring->clean_ptr]);
+					  &priv->tx_cbs[ring->clean_ptr],
+					  in_napi);
 		if (skb) {
 			pkts_compl++;
 			bytes_compl += GENET_CB(skb)->bytes_sent;
@@ -1984,7 +1993,7 @@ static unsigned int bcmgenet_tx_reclaim(struct net_device *dev,
 	struct sk_buff *skb;
 
 	spin_lock_bh(&ring->lock);
-	released = __bcmgenet_tx_reclaim(dev, ring);
+	released = __bcmgenet_tx_reclaim(dev, ring, false);
 	if (all) {
 		skb = NULL;
 		drop = (ring->prod_index - ring->c_index) & DMA_C_INDEX_MASK;
@@ -1994,11 +2003,11 @@ static unsigned int bcmgenet_tx_reclaim(struct net_device *dev,
 		while (drop--) {
 			cb_ptr = bcmgenet_put_txcb(priv, ring);
 			if (cb_ptr->is_xdp) {
-				bcmgenet_free_tx_cb(kdev, cb_ptr);
+				bcmgenet_free_tx_cb(kdev, cb_ptr, false);
 				continue;
 			}
 			skb = cb_ptr->skb;
-			bcmgenet_free_tx_cb(kdev, cb_ptr);
+			bcmgenet_free_tx_cb(kdev, cb_ptr, false);
 			if (skb && cb_ptr == GENET_CB(skb)->first_cb) {
 				dev_consume_skb_any(skb);
 				skb = NULL;
@@ -2026,7 +2035,7 @@ static int bcmgenet_tx_poll(struct napi_struct *napi, int budget)
 	struct netdev_queue *txq;
 
 	spin_lock(&ring->lock);
-	work_done = __bcmgenet_tx_reclaim(ring->priv->dev, ring);
+	work_done = __bcmgenet_tx_reclaim(ring->priv->dev, ring, true);
 	if (ring->free_bds > (MAX_SKB_FRAGS + 1)) {
 		txq = netdev_get_tx_queue(ring->priv->dev, ring->index);
 		netif_tx_wake_queue(txq);
@@ -2252,7 +2261,7 @@ out_unmap_frags:
 	/* Unmap successfully mapped control blocks */
 	while (i-- > 0) {
 		tx_cb_ptr = bcmgenet_put_txcb(priv, ring);
-		bcmgenet_free_tx_cb(kdev, tx_cb_ptr);
+		bcmgenet_free_tx_cb(kdev, tx_cb_ptr, false);
 	}
 
 	dev_kfree_skb(skb);
@@ -2350,8 +2359,15 @@ static unsigned int bcmgenet_desc_rx(struct bcmgenet_rx_ring *ring,
 		page = bcmgenet_rx_refill(ring, cb);
 
 		if (unlikely(!page)) {
+			/* Allocation failed; the old page is still on the
+			 * ring.  Drop the received frame and let the HW
+			 * reuse the buffer so the ring keeps making forward
+			 * progress - breaking out here would strand frames
+			 * until the next RX interrupt, which on a quiet
+			 * link may never come (the IRQ was already cleared
+			 * above). */
 			BCMGENET_STATS64_INC(stats, dropped);
-			break;
+			goto next;
 		}
 
 		/* Sync the page for CPU access.  The helper adds the pool's
@@ -2455,7 +2471,7 @@ static unsigned int bcmgenet_desc_rx(struct bcmgenet_rx_ring *ring,
 			case XDP_DROP:
 				page_pool_put_full_page(ring->page_pool,
 							page, true);
-				dev->stats.rx_dropped++;
+				BCMGENET_STATS64_INC(stats, dropped);
 				goto next;
 			case XDP_TX:
 				if (bcmgenet_xdp_xmit_back(priv, &xdp))
@@ -2466,7 +2482,7 @@ static unsigned int bcmgenet_desc_rx(struct bcmgenet_rx_ring *ring,
 				if (xdp_do_redirect(dev, &xdp, xdp_prog)) {
 					page_pool_put_full_page(ring->page_pool,
 								page, true);
-					dev->stats.rx_dropped++;
+					BCMGENET_STATS64_INC(stats, dropped);
 				} else {
 					xdp_redirect = true;
 				}
@@ -2851,7 +2867,10 @@ static int bcmgenet_init_rx_ring(struct bcmgenet_priv *priv,
 		.nid		= dev_to_node(&priv->pdev->dev),
 		.dev		= &priv->pdev->dev,
 		OOT_PAGE_POOL_NAPI_INIT(&ring->napi)
-		.dma_dir	= DMA_FROM_DEVICE,
+		/* XDP_TX transmits straight out of these pages, so the
+		 * device-direction syncs in the TX path must be legal on
+		 * this mapping, not just the RX sync-for-CPU. */
+		.dma_dir	= DMA_BIDIRECTIONAL,
 		.max_len	= RX_BUF_LENGTH,
 		.offset		= GENET_RX_HEADROOM,
 	};
@@ -3826,7 +3845,7 @@ static int bcmgenet_xdp_xmit_back(struct bcmgenet_priv *priv,
 	 */
 	if (unlikely(xdpf->headroom < sizeof(struct status_64))) {
 		xdp_return_frame_rx_napi(xdpf);
-		priv->dev->stats.tx_dropped++;
+		BCMGENET_STATS64_INC(&ring->stats64, dropped);
 		return 0;
 	}
 	tsb = xdpf->data - sizeof(struct status_64);
@@ -3840,17 +3859,19 @@ static int bcmgenet_xdp_xmit_back(struct bcmgenet_priv *priv,
 		spin_unlock(&ring->lock);
 		__netif_tx_unlock_bh(txq);
 		xdp_return_frame_rx_napi(xdpf);
-		priv->dev->stats.tx_dropped++;
+		BCMGENET_STATS64_INC(&ring->stats64, dropped);
 		return 0;
 	}
 
 	tx_cb = bcmgenet_get_txcb(priv, ring);
 
-	/* XDP_TX buffer is page_pool-backed, use page DMA addr directly */
+	/* XDP_TX buffer is page_pool-backed, use page DMA addr directly.
+	 * The pool is mapped DMA_BIDIRECTIONAL; the sync direction must
+	 * match the mapping. */
 	page = virt_to_head_page(xdpf->data);
 	dma = page_pool_get_dma_addr(page) + (tsb - page_address(page));
 	dma_sync_single_for_device(&priv->pdev->dev, dma, len,
-				   DMA_TO_DEVICE);
+				   DMA_BIDIRECTIONAL);
 
 	tx_cb->xdpf = xdpf;
 	tx_cb->is_xdp = true;
@@ -3889,6 +3910,11 @@ static int bcmgenet_xdp_xmit(struct net_device *dev, int n,
 
 	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK))
 		return -EINVAL;
+
+	/* Redirects can arrive after the device has been closed and its
+	 * rings torn down; bail out like every upstream XDP driver. */
+	if (unlikely(!netif_running(dev)))
+		return -ENETDOWN;
 
 	__netif_tx_lock_bh(txq);
 	spin_lock(&ring->lock);
