@@ -129,13 +129,16 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install packaging dependencies
-        # fakeroot: not strictly needed (Rules-Requires-Root: no), but keeps
-        # dpkg-buildpackage working should a rules change ever need root again;
-        # --no-install-recommends would otherwise leave it out.
+        # build-essential: dpkg-checkbuilddeps treats it as an implicit build
+        # dependency of every package, and the runner image ships compilers
+        # but not the metapackage itself, so dpkg-buildpackage aborts without
+        # it.  fakeroot: not strictly needed (Rules-Requires-Root: no), but
+        # keeps dpkg-buildpackage working should a rules change ever need
+        # root again; --no-install-recommends would otherwise leave it out.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            dpkg-dev debhelper dkms dh-dkms lintian fakeroot
+            build-essential dpkg-dev debhelper dkms dh-dkms lintian fakeroot
 
       - name: Build .deb packages
         run: make deb

@@ -33,10 +33,12 @@ jobs:
           fetch-depth: 0   # release notes need the previous tag
 
       - name: Install packaging dependencies
+        # build-essential: implicit build dependency of every package; the
+        # runner image ships compilers but not the metapackage itself.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            dpkg-dev debhelper dkms dh-dkms fakeroot
+            build-essential dpkg-dev debhelper dkms dh-dkms fakeroot
 
       - name: Derive version
         id: version
