@@ -28,10 +28,12 @@
  * ──────────────────────────────────────────────────────────────────────────── */
 
 /* kzalloc_objs() was introduced in 6.18.  Provide a simple fallback
- * using kcalloc() for older kernels.
+ * using kcalloc() for older kernels.  It has since been backported into
+ * stable series (6.12.100 has it), so key off the macro rather than the
+ * version -- same reasoning as RUNTIME_PM_OPS above.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,18,0)
 #include <linux/slab.h>
+#ifndef kzalloc_objs
 #define kzalloc_objs(TYPE_OR_VAR, COUNT) \
 	((typeof(TYPE_OR_VAR) *)kcalloc((COUNT), sizeof(typeof(TYPE_OR_VAR)), GFP_KERNEL))
 #endif
@@ -57,6 +59,24 @@
  */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6,5,0)
 static inline void netif_napi_set_irq(struct napi_struct *napi, int irq) {}
+#endif
+
+/* netdev_sw_irq_coalesce_default_on() was introduced in 6.5.  Reimplement it
+ * for older kernels: gro_flush_timeout and napi_defer_hard_irqs have been
+ * net_device members since well before 6.1.  Upstream deliberately skips the
+ * defaults on PREEMPT_RT, so mirror that.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,5,0)
+#include <linux/netdevice.h>
+static inline void netdev_sw_irq_coalesce_default_on(struct net_device *dev)
+{
+	WARN_ON(dev->reg_state == NETREG_REGISTERED);
+
+	if (!IS_ENABLED(CONFIG_PREEMPT_RT)) {
+		dev->gro_flush_timeout = 20000;
+		dev->napi_defer_hard_irqs = 1;
+	}
+}
 #endif
 
 /* netif_queue_set_napi() and the netdev_queue_type enum were introduced in
@@ -92,14 +112,21 @@ static inline void netif_queue_set_napi(struct net_device *dev,
 #endif
 
 /* ethtool_puts() was introduced in 6.9 as a fixed-width string copy helper.
- * On older kernels forward to ethtool_sprintf() which has the same effect.
+ * On older kernels forward to ethtool_sprintf(), which has the same effect.
+ *
+ * Do NOT define a shim under the kernel's own name here: 6.8.y stable
+ * backported ethtool_puts(), so a static definition collides with the real
+ * declaration on those kernels.  Drivers call oot_ethtool_puts(), which is
+ * safe either way.
  */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,9,0)
 #include <linux/ethtool.h>
-static inline void ethtool_puts(u8 **data, const char *str)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,9,0)
+static inline void oot_ethtool_puts(u8 **data, const char *str)
 {
 	ethtool_sprintf(data, "%s", str);
 }
+#else
+#define oot_ethtool_puts(data, str)	ethtool_puts((data), (str))
 #endif
 
 /* struct ethtool_keee (EEE with linkmode bitmaps) was introduced in 6.9.
@@ -300,6 +327,113 @@ static inline void page_pool_dma_sync_for_cpu(const struct page_pool *pool,
 	static int fn##__remove_compat(struct platform_device *pdev) \
 	{ fn(pdev); return 0; }
 #define OOT_PLATFORM_REMOVE(fn)        .remove = fn##__remove_compat
+#endif
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * Workqueue helpers
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/* disable_work(), disable_work_sync() and enable_work() were introduced in
+ * 6.10.  They add a disable counter on top of cancel_work[_sync](): while a
+ * work item is disabled, queueing it is rejected outright.
+ *
+ * On older kernels map them onto the cancel_work[_sync]() pattern the same
+ * drivers used before the conversion.  The counter itself cannot be
+ * emulated, so a work item "disabled" this way can still be re-queued;
+ * callers that rely on that must keep their own guard (r8169, the only user
+ * here, gates rtl_task() on its own flag bitmap and on netif_running()).
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,10,0)
+#include <linux/workqueue.h>
+static inline bool disable_work(struct work_struct *work)
+{
+	return cancel_work(work);
+}
+static inline bool disable_work_sync(struct work_struct *work)
+{
+	return cancel_work_sync(work);
+}
+static inline bool enable_work(struct work_struct *work)
+{
+	return false;
+}
+#endif
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * netdev queue helpers
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/* netif_subqueue_completed_wake() was introduced in 6.6.  Express it with
+ * the pieces netdev_queues.h already provides on 6.1: account the completed
+ * packets, then wake the queue if enough descriptors are free again.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,6,0)
+#include <net/netdev_queues.h>
+#define netif_subqueue_completed_wake(dev, idx, pkts, bytes, get_desc, start_thrs) \
+	do {								\
+		struct netdev_queue *_txq;				\
+									\
+		if ((pkts) && (bytes)) {				\
+			_txq = netdev_get_tx_queue((dev), (idx));	\
+			netdev_tx_completed_queue(_txq, (pkts), (bytes)); \
+			netif_txq_maybe_wake(_txq, (get_desc), (start_thrs)); \
+		}							\
+	} while (0)
+#endif
+
+/* net_device.wol_enabled moved into the separately allocated
+ * net_device.ethtool state struct in 6.10.  Drivers use this accessor so
+ * the field is reachable on both layouts.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,10,0)
+#define oot_netdev_wol_enabled(dev)	((dev)->wol_enabled)
+#else
+#define oot_netdev_wol_enabled(dev)	((dev)->ethtool->wol_enabled)
+#endif
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * PCI helpers
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/* PCI_IRQ_INTX was named PCI_IRQ_LEGACY before 6.8.  It is a macro, so
+ * #ifndef also covers kernels that backported the new spelling -- but only
+ * if linux/pci.h has already been read, otherwise this defines the fallback
+ * and the kernel header then redefines it.
+ */
+#include <linux/pci.h>
+#ifndef PCI_IRQ_INTX
+#define PCI_IRQ_INTX	PCI_IRQ_LEGACY
+#endif
+
+/* pcim_iomap_region() was introduced in 6.11 as a single-BAR replacement for
+ * pcim_iomap_regions() + pcim_iomap_table().  Build it from those on older
+ * kernels; both return the same managed mapping.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,11,0)
+#include <linux/pci.h>
+static inline void __iomem *pcim_iomap_region(struct pci_dev *pdev, int bar,
+					      const char *name)
+{
+	int rc = pcim_iomap_regions(pdev, BIT(bar), name);
+
+	if (rc)
+		return IOMEM_ERR_PTR(rc);
+
+	return pcim_iomap_table(pdev)[bar];
+}
+#endif
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * PHY helpers (continued)
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/* phy_support_eee() was introduced in 6.9, when phylib stopped advertising
+ * EEE unless the MAC opts in.  Before that phylib advertised EEE by default,
+ * so the correct fallback is to do nothing.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,9,0)
+#include <linux/phy.h>
+static inline void phy_support_eee(struct phy_device *phydev) {}
 #endif
 
 #endif /* _OOT_COMPAT_H_ */

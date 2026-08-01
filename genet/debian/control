@@ -4,6 +4,7 @@ Priority: optional
 Maintainer: Sascha <sascha@localhost>
 Build-Depends: debhelper-compat (= 13), dkms
 Standards-Version: 4.6.2
+Homepage: https://github.com/stratuMAK/xdp-backports
 
 Package: genet-xdp-dkms
 Architecture: all

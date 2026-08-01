@@ -1,5 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: r8169-xdp
+Source: https://github.com/stratuMAK/xdp-backports
 License: GPL-2.0
 
 Files: *

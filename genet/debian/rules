@@ -2,17 +2,34 @@
 
 export DH_VERBOSE = 1
 
+# Single source of truth for the package version: debian/changelog.
+# dkms.conf and the dh_install file list embed the version in /usr/src paths,
+# so both are generated from their .in templates at build time.
+VERSION := $(shell dpkg-parsechangelog -SVersion)
+PKG := genet-xdp-dkms
+
+GENERATED := dkms.conf debian/$(PKG).install
+
 %:
 	dh $@ --with dkms
 
 override_dh_auto_configure:
-override_dh_auto_build:
 override_dh_auto_test:
 override_dh_auto_install:
+
+# Runs before dh_install and dh_dkms, both of which consume the generated files.
+override_dh_auto_build:
+	sed 's/@VERSION@/$(VERSION)/g' dkms.conf.in > dkms.conf
+	sed 's/@VERSION@/$(VERSION)/g' debian/$(PKG).install.in > debian/$(PKG).install
+
 override_dh_auto_clean:
+	rm -f $(GENERATED)
+	# Kbuild leaves *.mod.c behind after an in-tree `make`; the *.c glob in
+	# debian/*.install would otherwise ship it inside the DKMS source tree.
+	rm -f *.mod.c
 
 override_dh_install:
 	dh_install
 
 override_dh_dkms:
-	dh_dkms -V 6.18.35+xdp1
+	dh_dkms -V $(VERSION)

@@ -28,7 +28,13 @@
 #include <linux/bitfield.h>
 #include <linux/prefetch.h>
 #include <linux/ipv6.h>
+
+#include <linux/version.h>
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,12,0)
+#include <asm/unaligned.h>
+#else
 #include <linux/unaligned.h>
+#endif
 #include <linux/bpf.h>
 #include <linux/bpf_trace.h>
 #include <linux/filter.h>
@@ -1702,7 +1708,7 @@ static void __rtl8169_set_wol(struct rtl8169_private *tp, u32 wolopts)
 
 	if (!tp->dash_enabled) {
 		rtl_set_d3_pll_down(tp, !wolopts);
-		tp->dev->ethtool->wol_enabled = wolopts ? 1 : 0;
+		oot_netdev_wol_enabled(tp->dev) = wolopts ? 1 : 0;
 	}
 }
 
@@ -5520,6 +5526,8 @@ static int r8169_mdio_write_reg(struct mii_bus *mii_bus, int phyaddr,
 	return 0;
 }
 
+/* The mii_bus C45 callbacks were only added in 6.3; see r8169_mdio_register(). */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,3,0)
 static int r8169_mdio_read_reg_c45(struct mii_bus *mii_bus, int addr,
 				   int devnum, int regnum)
 {
@@ -5546,6 +5554,7 @@ static int r8169_mdio_write_reg_c45(struct mii_bus *mii_bus, int addr,
 
 	return 0;
 }
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,3,0) */
 
 static int r8169_mdio_register(struct rtl8169_private *tp)
 {
@@ -5577,10 +5586,16 @@ static int r8169_mdio_register(struct rtl8169_private *tp)
 	new_bus->read = r8169_mdio_read_reg;
 	new_bus->write = r8169_mdio_write_reg;
 
+	/* The mii_bus C45 callbacks were only added in 6.3.  Upstream r8169
+	 * had no C45 support at all before that, so mirroring it here keeps
+	 * older kernels at exactly the behaviour they always had.
+	 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,3,0)
 	if (tp->mac_version >= RTL_GIGA_MAC_VER_40) {
 		new_bus->read_c45 = r8169_mdio_read_reg_c45;
 		new_bus->write_c45 = r8169_mdio_write_reg_c45;
 	}
+#endif
 
 	ret = devm_mdiobus_register(&pdev->dev, new_bus);
 	if (ret)
@@ -5885,7 +5900,7 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 		rtl_set_d3_pll_down(tp, true);
 	} else {
 		rtl_set_d3_pll_down(tp, false);
-		dev->ethtool->wol_enabled = 1;
+		oot_netdev_wol_enabled(dev) = 1;
 	}
 
 	jumbo_max = rtl_jumbo_max(tp);
