@@ -163,6 +163,11 @@ git tag v6.18.36+xdp2
 git push origin v6.18.36+xdp2
 ```
 
+Push the tag only — do not create the release in the web UI. Doing so creates
+the tag as a side effect, and the workflow then finds a release it did not
+make. It recovers (it fills the existing release in rather than failing), but
+the release ends up with whatever title and body the UI set.
+
 The compile matrix uses mainline tarballs prepared with
 `scripts/prepare-kernel.sh`, which you can also run locally:
 

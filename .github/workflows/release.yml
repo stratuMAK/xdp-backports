@@ -126,7 +126,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --title "$GITHUB_REF_NAME" \
-            --notes-file RELEASE_NOTES.md \
-            ./*.deb SHA256SUMS
+          set -euo pipefail
+          # A release for the tag can already exist: creating one in the web UI
+          # creates the tag too, and that push is what runs this workflow, so
+          # `gh release create` would then fail on a release it did not make.
+          # Re-running a failed job hits the same case. Fill the existing
+          # release in instead, so a tag always ends up with the artifacts and
+          # the generated notes either way. --draft=false because the point of
+          # this job is to publish; a draft left behind would look like a
+          # silent no-op.
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "release $GITHUB_REF_NAME already exists — updating it"
+            gh release edit "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file RELEASE_NOTES.md \
+              --draft=false
+            gh release upload "$GITHUB_REF_NAME" --clobber \
+              ./*.deb SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file RELEASE_NOTES.md \
+              ./*.deb SHA256SUMS
+          fi
