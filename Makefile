@@ -8,7 +8,7 @@ $(DRIVERS):
 	$(MAKE) -C $@ modules
 
 clean:
-	@for d in $(DRIVERS); do $(MAKE) -C $$d clean; done
+	@set -e; for d in $(DRIVERS); do $(MAKE) -C $$d clean; done
 
 distclean: clean
 	@for d in $(DRIVERS); do \
@@ -19,8 +19,8 @@ distclean: clean
 	rm -f *.deb *.buildinfo *.changes
 
 deb:
-	@for d in $(DRIVERS); do \
+	@set -e; for d in $(DRIVERS); do \
 		echo "=== Building $$d-xdp-dkms package ==="; \
-		cd $$d && dpkg-buildpackage -us -uc -b && cd ..; \
+		(cd $$d && dpkg-buildpackage -us -uc -b); \
 	done
-	@echo "=== Done. Packages are in parent directory ==="
+	@echo "=== Done. Packages are in $(CURDIR) ==="

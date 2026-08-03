@@ -1,0 +1,168 @@
+name: build
+
+on:
+  # Only main: PR branches are covered by the pull_request trigger, and
+  # running both would double up CI for every same-repo PR.
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # Called by release.yml so a tag cannot produce a release unless every
+  # driver still compiles across the supported kernel range.
+  workflow_call:
+    inputs:
+      upload_artifacts:
+        description: 'Upload the built .deb files as an artifact'
+        type: boolean
+        default: true
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  modules:
+    name: linux ${{ matrix.kernel }} / ${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      # One entry per supported deployment target, not a cartesian product:
+      # each driver is only built on the kernels it is supported on.
+      #
+      #   6.1.180  Debian 12 x86_64 -- e1000e and r8169 only; macb and genet
+      #            are SoC drivers that are not deployed on Debian x86_64 and
+      #            would need substantial backporting to build there.
+      #   6.12.100 Debian 13 (x86_64) and Raspberry Pi -- all four.
+      #   6.18.41  Raspberry Pi -- all four.
+      #
+      # Versions are the current point release of each series, NOT the .0
+      # release: nobody runs 6.1.0, and stable backports change the picture
+      # substantially (e1000e builds on 6.1.180 but fails on 6.1.0). Bump
+      # them periodically against https://www.kernel.org/releases.json.
+      matrix:
+        include:
+          - kernel: '6.1.180'
+            arch: x86_64
+            drivers: e1000e r8169
+          - kernel: '6.12.100'
+            arch: x86_64
+            drivers: macb genet e1000e r8169
+          - kernel: '6.12.100'
+            arch: arm64
+            drivers: macb genet e1000e r8169
+          - kernel: '6.18.41'
+            arch: x86_64
+            drivers: macb genet e1000e r8169
+          - kernel: '6.18.41'
+            arch: arm64
+            drivers: macb genet e1000e r8169
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libelf-dev libssl-dev rsync
+          if [ "${{ matrix.arch }}" = arm64 ]; then
+            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          fi
+
+      - name: Cache kernel tarball
+        uses: actions/cache@v4
+        with:
+          path: ~/kernel-tarballs
+          key: kernel-tarball-${{ matrix.kernel }}
+
+      - name: Prepare kernel ${{ matrix.kernel }}
+        run: |
+          KDIR="$(scripts/prepare-kernel.sh '${{ matrix.kernel }}' '${{ matrix.arch }}' \
+                    "$RUNNER_TEMP/kernels" ~/kernel-tarballs)"
+          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
+
+      - name: Build modules
+        run: |
+          # pipefail matters: the build is piped into tee below.
+          set -euo pipefail
+          if [ "${{ matrix.arch }}" = arm64 ]; then
+            export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          fi
+          # The prepared tree has no Module.symvers (that would need a full
+          # kernel build), so tell modpost to warn about unresolved symbols
+          # instead of erroring. Compile errors still fail the job.
+          export KBUILD_MODPOST_WARN=1
+          make -j"$(nproc)" KDIR="$KDIR" DRIVERS="${{ matrix.drivers }}" \
+            2>&1 | tee build.log
+
+      - name: Check modules were produced
+        run: |
+          for d in ${{ matrix.drivers }}; do
+            ko="$d/${d}_xdp.ko"
+            [ -f "$ko" ] || { echo "::error::$ko was not built"; exit 1; }
+            echo "$ko: $(stat -c %s "$ko") bytes"
+          done
+
+      - name: Report compiler warnings
+        if: always()
+        run: |
+          if [ ! -f build.log ]; then
+            # Don't claim a clean build when it never got as far as compiling.
+            echo "build log missing (build failed before compilation) — linux ${{ matrix.kernel }} / ${{ matrix.arch }}" \
+              >> "$GITHUB_STEP_SUMMARY"
+          elif grep -E '\bwarning:' build.log > warnings.txt; then
+            {
+              echo "### Warnings — linux ${{ matrix.kernel }} / ${{ matrix.arch }}"
+              echo '```'
+              sort -u warnings.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            sort -u warnings.txt | while read -r w; do echo "::warning::$w"; done
+          else
+            echo "no warnings — linux ${{ matrix.kernel }} / ${{ matrix.arch }}" \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  packages:
+    name: DKMS packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packaging dependencies
+        # build-essential: dpkg-checkbuilddeps treats it as an implicit build
+        # dependency of every package, and the runner image ships compilers
+        # but not the metapackage itself, so dpkg-buildpackage aborts without
+        # it.  fakeroot: not strictly needed (Rules-Requires-Root: no), but
+        # keeps dpkg-buildpackage working should a rules change ever need
+        # root again; --no-install-recommends would otherwise leave it out.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential dpkg-dev debhelper dkms dh-dkms lintian fakeroot
+
+      - name: Build .deb packages
+        run: make deb
+
+      - name: Verify package contents
+        run: scripts/check-deb.sh .
+
+      - name: Lintian
+        continue-on-error: true
+        run: lintian --no-tag-display-limit ./*.deb
+
+      # toJSON distinguishes "input not set" (null, on push/PR runs — upload)
+      # from an explicit false; GitHub's loose == would coerce null to false.
+      - uses: actions/upload-artifact@v4
+        if: toJSON(inputs.upload_artifacts) != 'false'
+        with:
+          name: debs
+          path: '*.deb'
+          if-no-files-found: error
+
+  scripts:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+      - run: shellcheck scripts/*.sh

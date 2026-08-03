@@ -64,6 +64,17 @@ sudo modprobe e1000e_xdp
 > sudo rmmod e1000e
 > ```
 
+### Limitations
+
+- **XDP requires MTU ≤ 1518** (no jumbo frames while a program is
+  attached).  RX buffers are 4K page_pool pages with 256 bytes of XDP
+  headroom, so the hardware segment size is capped at 2048 bytes;
+  above MTU 1518 the driver assembles each frame from multiple
+  segments, which single-buffer XDP cannot process.  Program attach at
+  jumbo MTU and MTU changes into jumbo range with a program attached
+  both fail cleanly.  Jumbo frames without XDP keep working (frames
+  are chained from 2048-byte segments).
+
 ## Target Kernel Range
 
 **Linux 6.1 – 6.18+**
@@ -108,4 +119,4 @@ modifications:
 
 - Parent directory: macb-xdp out-of-tree module (same build pattern)
 - Upstream reference: `drivers/net/ethernet/intel/e1000e/` in `torvalds/linux`
-- EtherCAT master with XDP transport: `sittner/ethercat`
+- EtherCAT master with XDP transport: `stratuMAK/ethercat`

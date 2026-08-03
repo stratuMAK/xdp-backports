@@ -1,0 +1,7 @@
+*.c /usr/src/macb-xdp-@VERSION@/macb/
+*.h /usr/src/macb-xdp-@VERSION@/macb/
+Kbuild /usr/src/macb-xdp-@VERSION@/macb/
+Makefile /usr/src/macb-xdp-@VERSION@/macb/
+../compat/compat.h /usr/src/macb-xdp-@VERSION@/compat/
+dkms.conf /usr/src/macb-xdp-@VERSION@/
+macb-xdp.conf /etc/modprobe.d/

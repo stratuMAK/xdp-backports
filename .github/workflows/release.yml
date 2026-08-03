@@ -1,0 +1,132 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  # Dry run: builds and uploads artifacts, creates no release.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Package version to stamp (e.g. 6.18.35+xdp2)'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  # A tag must not produce a release unless the full compile matrix passes.
+  verify:
+    uses: ./.github/workflows/build.yml
+    with:
+      # The release job uploads its own debs-<version> artifact built from
+      # the stamped changelog; the un-stamped one would only duplicate it.
+      upload_artifacts: false
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # release notes need the previous tag
+
+      - name: Install packaging dependencies
+        # build-essential: implicit build dependency of every package; the
+        # runner image ships compilers but not the metapackage itself.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential dpkg-dev debhelper dkms dh-dkms fakeroot
+
+      - name: Derive version
+        id: version
+        # The input/tag value is passed via env, not interpolated into the
+        # script, so a crafted tag name cannot inject shell commands.
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            version="$INPUT_VERSION"
+          else
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Package version: $version"
+
+      - name: Stamp version and changelog entries from git
+        env:
+          DEBFULLNAME: xdp-backports CI
+          DEBEMAIL: ci@users.noreply.github.com
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Entries come from the commits since the previous tag, filtered per
+          # driver, so each package documents only its own changes.
+          scripts/set-version.sh --from-git "$VERSION"
+          for d in macb e1000e genet r8169; do
+            echo "--- $d"
+            head -20 "$d/debian/changelog"
+          done
+
+      - name: Build .deb packages
+        run: make deb
+
+      - name: Verify package contents
+        run: scripts/check-deb.sh .
+
+      - name: Checksums
+        run: sha256sum ./*.deb | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debs-${{ steps.version.outputs.version }}
+          path: |
+            *.deb
+            SHA256SUMS
+          if-no-files-found: error
+
+      - name: Compose release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          version="$VERSION"
+          prev="$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)"
+
+          {
+            echo "## Install"
+            echo
+            echo 'DKMS packages rebuild the modules automatically on kernel upgrades.'
+            echo
+            echo '```bash'
+            echo 'sudo apt install dkms'
+            for d in macb e1000e genet r8169; do
+              echo "sudo dpkg -i ${d}-xdp-dkms_${version}_all.deb"
+            done
+            echo '```'
+            echo
+            echo 'Install only the driver you need. Each package blacklists the'
+            echo 'matching in-tree module via `/etc/modprobe.d/`.'
+            echo
+            echo "## Changes"
+            echo
+            if [ -n "$prev" ]; then
+              git log --no-merges --pretty='- %s' "$prev..$GITHUB_REF_NAME"
+            else
+              git log --no-merges --pretty='- %s' -20 "$GITHUB_REF_NAME"
+            fi
+          } > RELEASE_NOTES.md
+          cat RELEASE_NOTES.md
+
+      - name: Create GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file RELEASE_NOTES.md \
+            ./*.deb SHA256SUMS

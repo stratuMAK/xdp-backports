@@ -20,7 +20,9 @@
 #include <linux/of.h>
 #include <linux/of_net.h>
 #include <linux/of_mdio.h>
-#include <linux/platform_data/bcmgenet.h>
+/* struct bcmgenet_platform_data comes from compat.h (via bcmgenet.h): the
+ * upstream header is gone in 6.19.
+ */
 #include <linux/platform_data/mdio-bcm-unimac.h>
 
 #include "bcmgenet.h"

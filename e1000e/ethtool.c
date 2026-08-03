@@ -1173,7 +1173,8 @@ static int e1000_setup_desc_rings(struct e1000_adapter *adapter)
 	if (!tx_ring->count)
 		tx_ring->count = E1000_DEFAULT_TXD;
 
-	tx_ring->buffer_info = kzalloc_objs(struct e1000_buffer, tx_ring->count);
+	tx_ring->buffer_info = kcalloc(tx_ring->count,
+				       sizeof(struct e1000_buffer), GFP_KERNEL);
 	if (!tx_ring->buffer_info) {
 		ret_val = 1;
 		goto err_nomem;
@@ -1233,7 +1234,8 @@ static int e1000_setup_desc_rings(struct e1000_adapter *adapter)
 	if (!rx_ring->count)
 		rx_ring->count = E1000_DEFAULT_RXD;
 
-	rx_ring->buffer_info = kzalloc_objs(struct e1000_buffer, rx_ring->count);
+	rx_ring->buffer_info = kcalloc(rx_ring->count,
+				       sizeof(struct e1000_buffer), GFP_KERNEL);
 	if (!rx_ring->buffer_info) {
 		ret_val = 5;
 		goto err_nomem;
@@ -2096,56 +2098,87 @@ static void e1000_get_strings(struct net_device __always_unused *netdev,
 	}
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)
-static int e1000_get_rxfh_fields(struct net_device *netdev,
-				 struct ethtool_rxfh_fields *info)
+/* struct ethtool_rxfh_fields and the .get_rxfh_fields op were introduced in
+ * 6.17 (ethtool.h at v6.14/v6.15/v6.16 has neither); before that the same
+ * information is reported through .get_rxnfc, so older kernels get a
+ * .get_rxnfc wrapper around the shared helper below.
+ */
+static u64 e1000_get_rss_hash_opts(struct e1000_adapter *adapter,
+				   u32 flow_type)
 {
-	struct e1000_adapter *adapter = netdev_priv(netdev);
 	struct e1000_hw *hw = &adapter->hw;
+	u64 data = 0;
 	u32 mrqc;
-
-	info->data = 0;
 
 	mrqc = er32(MRQC);
 
 	if (!(mrqc & E1000_MRQC_RSS_FIELD_MASK))
 		return 0;
 
-	switch (info->flow_type) {
+	switch (flow_type) {
 	case TCP_V4_FLOW:
 		if (mrqc & E1000_MRQC_RSS_FIELD_IPV4_TCP)
-			info->data |= RXH_L4_B_0_1 | RXH_L4_B_2_3;
+			data |= RXH_L4_B_0_1 | RXH_L4_B_2_3;
 		fallthrough;
 	case UDP_V4_FLOW:
 	case SCTP_V4_FLOW:
 	case AH_ESP_V4_FLOW:
 	case IPV4_FLOW:
 		if (mrqc & E1000_MRQC_RSS_FIELD_IPV4)
-			info->data |= RXH_IP_SRC | RXH_IP_DST;
+			data |= RXH_IP_SRC | RXH_IP_DST;
 		break;
 	case TCP_V6_FLOW:
 		if (mrqc & E1000_MRQC_RSS_FIELD_IPV6_TCP)
-			info->data |= RXH_L4_B_0_1 | RXH_L4_B_2_3;
+			data |= RXH_L4_B_0_1 | RXH_L4_B_2_3;
 		fallthrough;
 	case UDP_V6_FLOW:
 	case SCTP_V6_FLOW:
 	case AH_ESP_V6_FLOW:
 	case IPV6_FLOW:
 		if (mrqc & E1000_MRQC_RSS_FIELD_IPV6)
-			info->data |= RXH_IP_SRC | RXH_IP_DST;
+			data |= RXH_IP_SRC | RXH_IP_DST;
 		break;
 	default:
 		break;
 	}
+	return data;
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,17,0)
+static int e1000_get_rxfh_fields(struct net_device *netdev,
+				 struct ethtool_rxfh_fields *info)
+{
+	info->data = e1000_get_rss_hash_opts(netdev_priv(netdev),
+					     info->flow_type);
 	return 0;
 }
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) */
+#else
+static int e1000_get_rxnfc(struct net_device *netdev,
+			   struct ethtool_rxnfc *info,
+			   u32 __always_unused *rule_locs)
+{
+	if (info->cmd != ETHTOOL_GRXFH)
+		return -EOPNOTSUPP;
 
-/* struct ethtool_keee (with linkmode bitmask fields) was introduced in 6.5.
- * On older kernels the ethtool_ops callbacks use struct ethtool_eee with
- * u32 advertised/supported/lp_advertised fields.
+	info->data = e1000_get_rss_hash_opts(netdev_priv(netdev),
+					     info->flow_type);
+	return 0;
+}
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,17,0) */
+
+/* struct ethtool_keee (with linkmode bitmask fields) was introduced in 6.9,
+ * together with the linkmode-based mii_eee_cap1_mod_linkmode_t().  On older
+ * kernels the ethtool_ops callbacks use struct ethtool_eee with u32
+ * advertised/supported/lp_advertised fields.
+ *
+ * This gate used to say 6.5, which broke 6.5-6.8: those kernels are new
+ * enough to take the modern branch, but struct ethtool_keee does not exist
+ * there, so compat.h aliases it to the u32-based struct ethtool_eee and the
+ * mii_eee_cap1_mod_linkmode_t() calls get an integer where they want a
+ * linkmode pointer.  6.6.y and 6.8.y backported that helper but not the
+ * struct, so the mismatch is real and not just a naming difference.
  */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,5,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,9,0)
 static int e1000e_get_eee(struct net_device *netdev, struct ethtool_keee *edata)
 {
 	struct e1000_adapter *adapter = netdev_priv(netdev);
@@ -2261,9 +2294,9 @@ static int e1000e_set_eee(struct net_device *netdev, struct ethtool_keee *edata)
 
 	return 0;
 }
-#else /* LINUX_VERSION_CODE < KERNEL_VERSION(6,5,0) */
+#else /* LINUX_VERSION_CODE < KERNEL_VERSION(6,9,0) */
 
-/* Legacy EEE callbacks for kernels 6.1-6.4 that use struct ethtool_eee
+/* Legacy EEE callbacks for kernels 6.1-6.8 that use struct ethtool_eee
  * with u32 advertised bitmask fields.
  */
 static int e1000e_get_eee(struct net_device *netdev, struct ethtool_eee *edata)
@@ -2375,7 +2408,7 @@ static int e1000e_set_eee(struct net_device *netdev, struct ethtool_eee *edata)
 
 	return 0;
 }
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,5,0) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,9,0) */
 
 
 static int e1000e_get_ts_info(struct net_device *netdev,
@@ -2501,8 +2534,10 @@ static const struct ethtool_ops e1000_ethtool_ops = {
 	.get_sset_count		= e1000e_get_sset_count,
 	.get_coalesce		= e1000_get_coalesce,
 	.set_coalesce		= e1000_set_coalesce,
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,17,0)
 	.get_rxfh_fields	= e1000_get_rxfh_fields,
+#else
+	.get_rxnfc		= e1000_get_rxnfc,
 #endif
 	.get_ts_info		= e1000e_get_ts_info,
 	.get_eee		= e1000e_get_eee,

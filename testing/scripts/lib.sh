@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0
+# shellcheck shell=bash
 # Shared helpers for the local DUT stress scripts.  Source, don't run.
 
 set -u
@@ -11,12 +12,37 @@ need_root() { [ "$(id -u)" = 0 ] || die "run as root"; }
 
 # Record a dmesg baseline; dmesg_check later fails on new WARN/BUG/oops
 # or page_pool leak complaints.
-dmesg_baseline() { dmesg | wc -l > /tmp/xdptest.dmesg.base; }
+#
+# The baseline is a unique marker line logged into the kernel ring
+# buffer via /dev/kmsg (needs root, which the tests require anyway):
+# unlike a line count it survives ring-buffer wrap-around during long
+# soaks.  dmesg_check scans everything after the LAST occurrence of the
+# marker; if the buffer wrapped past the marker it falls back to
+# scanning the whole buffer (and says so) rather than passing silently.
+XDPTEST_DMESG_MARKER=""
+
+dmesg_baseline() {
+	XDPTEST_DMESG_MARKER="xdptest-dmesg-baseline-$$-$(date +%s%N)"
+	echo "$XDPTEST_DMESG_MARKER" > /dev/kmsg ||
+		die "cannot write baseline marker to /dev/kmsg"
+}
 
 dmesg_check() {
-	local base bad
-	base=$(cat /tmp/xdptest.dmesg.base 2>/dev/null || echo 0)
-	bad=$(dmesg | tail -n "+$((base + 1))" | grep -iE \
+	local buf bad
+	buf=$(dmesg)
+	if [ -n "$XDPTEST_DMESG_MARKER" ]; then
+		if printf '%s\n' "$buf" | grep -qF "$XDPTEST_DMESG_MARKER"; then
+			# keep only the lines after the last marker
+			buf=$(printf '%s\n' "$buf" | awk \
+				-v m="$XDPTEST_DMESG_MARKER" \
+				'index($0, m) { out = ""; next }
+				 { out = out $0 "\n" }
+				 END { printf "%s", out }')
+		else
+			echo "WARNING: dmesg baseline marker lost (ring buffer wrapped); scanning the full buffer" >&2
+		fi
+	fi
+	bad=$(printf '%s\n' "$buf" | grep -iE \
 		"WARNING|BUG:|Oops|Call Trace|page_pool.*leak|watchdog|deadlock|scheduling while atomic" \
 		|| true)
 	if [ -n "$bad" ]; then

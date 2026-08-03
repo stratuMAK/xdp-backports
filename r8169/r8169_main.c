@@ -28,7 +28,13 @@
 #include <linux/bitfield.h>
 #include <linux/prefetch.h>
 #include <linux/ipv6.h>
+
+#include <linux/version.h>
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,12,0)
+#include <asm/unaligned.h>
+#else
 #include <linux/unaligned.h>
+#endif
 #include <linux/bpf.h>
 #include <linux/bpf_trace.h>
 #include <linux/filter.h>
@@ -1702,7 +1708,7 @@ static void __rtl8169_set_wol(struct rtl8169_private *tp, u32 wolopts)
 
 	if (!tp->dash_enabled) {
 		rtl_set_d3_pll_down(tp, !wolopts);
-		tp->dev->ethtool->wol_enabled = wolopts ? 1 : 0;
+		oot_netdev_wol_enabled(tp->dev) = wolopts ? 1 : 0;
 	}
 }
 
@@ -1804,10 +1810,8 @@ static inline u32 rtl8169_tx_vlan_tag(struct sk_buff *skb)
 		TxVlanTag | swab16(skb_vlan_tag_get(skb)) : 0x00;
 }
 
-static void rtl8169_rx_vlan_tag(struct RxDesc *desc, struct sk_buff *skb)
+static void rtl8169_rx_vlan_tag(u32 opts2, struct sk_buff *skb)
 {
-	u32 opts2 = le32_to_cpu(desc->opts2);
-
 	if (opts2 & RxVlanTag)
 		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), swab16(opts2 & 0xffff));
 }
@@ -4022,10 +4026,15 @@ static void rtl8169_rx_clear(struct rtl8169_private *tp)
 {
 	int i;
 
-	for (i = 0; i < NUM_RX_DESC && tp->Rx_databuff[i]; i++) {
-		page_pool_put_full_page(tp->page_pool, tp->Rx_databuff[i],
-					false);
-		tp->Rx_databuff[i] = NULL;
+	/* Walk the whole ring and skip holes instead of stopping at the
+	 * first one; stopping early would leak every page behind a refill
+	 * hole and trip the page_pool in-flight warning on destroy. */
+	for (i = 0; i < NUM_RX_DESC; i++) {
+		if (tp->Rx_databuff[i]) {
+			page_pool_put_full_page(tp->page_pool,
+						tp->Rx_databuff[i], false);
+			tp->Rx_databuff[i] = NULL;
+		}
 		tp->RxDescArray[i].addr = 0;
 		tp->RxDescArray[i].opts1 = 0;
 	}
@@ -4567,6 +4576,7 @@ static void rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 		   int budget)
 {
 	unsigned int dirty_tx, bytes_compl = 0, pkts_compl = 0;
+	unsigned int xdp_compl = 0;
 	struct sk_buff *skb = NULL;
 
 	dirty_tx = tp->dirty_tx;
@@ -4586,6 +4596,7 @@ static void rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 			rtl8169_unmap_tx_skb(tp, entry);
 			if (xdpf)
 				xdp_return_frame_rx_napi(xdpf);
+			xdp_compl++;
 		} else {
 			skb = tx_info->skb;
 			rtl8169_unmap_tx_skb(tp, entry);
@@ -4603,7 +4614,14 @@ static void rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 		dev_sw_netstats_tx_add(dev, pkts_compl, bytes_compl);
 		WRITE_ONCE(tp->dirty_tx, dirty_tx);
 
-		netif_subqueue_completed_wake(dev, 0, pkts_compl, bytes_compl,
+		/* The wake condition inside the helper only fires when the
+		 * pkts argument is non-zero, so XDP completions must be
+		 * counted in or a queue stopped by the skb path could stay
+		 * stopped forever under pure XDP_TX/redirect load.  BQL is
+		 * unaffected: XDP frames are never sent-accounted, and the
+		 * completed-queue helper only consumes the bytes value. */
+		netif_subqueue_completed_wake(dev, 0, pkts_compl + xdp_compl,
+					      bytes_compl,
 					      rtl_tx_slots_avail(tp),
 					      R8169_TX_START_THRS);
 		/*
@@ -4621,12 +4639,95 @@ static void rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 
 /* ── XDP transmit helpers ───────────────────────────────────────────── */
 
+/* XDP twin of rtl8125_quirk_udp_padto(): parse the raw frame, since an
+ * xdp_frame carries no transport-header metadata.  Frames that cannot
+ * be parsed get no quirk padding, matching the skb path's behavior
+ * when the transport header is not set. */
+static unsigned int rtl8125_xdp_quirk_udp_padto(const void *data,
+						unsigned int len)
+{
+	unsigned int thoff, trans_data_len, padto = 0;
+	const struct ethhdr *eth = data;
+
+	if (len >= 128 + RTL_MIN_PATCH_LEN || len < sizeof(*eth))
+		return 0;
+
+	switch (eth->h_proto) {
+	case htons(ETH_P_IP): {
+		const struct iphdr *ih = data + sizeof(*eth);
+
+		if (len < sizeof(*eth) + sizeof(*ih) ||
+		    ih->protocol != IPPROTO_UDP)
+			return 0;
+		thoff = sizeof(*eth) + ih->ihl * 4;
+		break;
+	}
+	case htons(ETH_P_IPV6): {
+		const struct ipv6hdr *i6h = data + sizeof(*eth);
+
+		if (len < sizeof(*eth) + sizeof(*i6h) ||
+		    i6h->nexthdr != IPPROTO_UDP)
+			return 0;
+		thoff = sizeof(*eth) + sizeof(*i6h);
+		break;
+	}
+	default:
+		return 0;
+	}
+
+	if (thoff > len)
+		return 0;
+	trans_data_len = len - thoff;
+
+	if (trans_data_len >= offsetof(struct udphdr, len) &&
+	    trans_data_len < RTL_MIN_PATCH_LEN) {
+		const struct udphdr *uh = data + thoff;
+		u16 dest = ntohs(uh->dest);
+
+		/* dest is a standard PTP port */
+		if (dest == 319 || dest == 320)
+			padto = len + RTL_MIN_PATCH_LEN - trans_data_len;
+	}
+
+	if (trans_data_len < sizeof(struct udphdr))
+		padto = max_t(unsigned int, padto,
+			      len + sizeof(struct udphdr) - trans_data_len);
+
+	return padto;
+}
+
+/* XDP twin of rtl_quirk_packet_padto() */
+static unsigned int rtl_xdp_quirk_padto(struct rtl8169_private *tp,
+					const void *data, unsigned int len)
+{
+	unsigned int padto = 0;
+
+	switch (tp->mac_version) {
+	case RTL_GIGA_MAC_VER_61 ... RTL_GIGA_MAC_VER_63:
+		padto = rtl8125_xdp_quirk_udp_padto(data, len);
+		break;
+	default:
+		break;
+	}
+
+	switch (tp->mac_version) {
+	case RTL_GIGA_MAC_VER_34:
+	case RTL_GIGA_MAC_VER_61 ... RTL_GIGA_MAC_VER_LAST:
+		padto = max_t(unsigned int, padto, ETH_ZLEN);
+		break;
+	default:
+		break;
+	}
+
+	return padto;
+}
+
 static int rtl8169_xdp_queue_one(struct rtl8169_private *tp,
 				 struct xdp_frame *xdpf, bool dma_map)
 {
 	struct TxDesc *txd;
 	struct ring_info *tx_info;
-	unsigned int entry;
+	unsigned int entry, padto;
 	dma_addr_t dma;
 	u32 opts1;
 	u32 len;
@@ -4637,21 +4738,17 @@ static int rtl8169_xdp_queue_one(struct rtl8169_private *tp,
 	len = xdpf->len;
 
 	/* Like the skb path (rtl_quirk_packet_padto), these MACs do not
-	 * auto-pad short frames; pad in the frame's tailroom. */
-	switch (tp->mac_version) {
-	case RTL_GIGA_MAC_VER_34:
-	case RTL_GIGA_MAC_VER_61 ... RTL_GIGA_MAC_VER_LAST:
-		if (len < ETH_ZLEN) {
-			if (unlikely((void *)xdpf->data + ETH_ZLEN >
-				     (void *)xdpf + xdpf->frame_sz -
-				     SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))
-				return -ENOSPC;
-			memset(xdpf->data + len, 0, ETH_ZLEN - len);
-			len = ETH_ZLEN;
-		}
-		break;
-	default:
-		break;
+	 * auto-pad short frames, and the RTL8125A/B additionally require
+	 * short UDP frames to PTP ports to be padded around a hardware
+	 * patching bug; pad in the frame's tailroom. */
+	padto = rtl_xdp_quirk_padto(tp, xdpf->data, len);
+	if (len < padto) {
+		if (unlikely((void *)xdpf->data + padto >
+			     (void *)xdpf + xdpf->frame_sz -
+			     SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))
+			return -ENOSPC;
+		memset(xdpf->data + len, 0, padto - len);
+		len = padto;
 	}
 
 	entry = tp->cur_tx % NUM_TX_DESC;
@@ -4671,8 +4768,10 @@ static int rtl8169_xdp_queue_one(struct rtl8169_private *tp,
 		page_offset = (unsigned long)xdpf->data -
 			      (unsigned long)page_address(page);
 		dma = page_pool_get_dma_addr(page) + page_offset;
+		/* The pool is mapped DMA_BIDIRECTIONAL; the sync direction
+		 * must match the mapping. */
 		dma_sync_single_for_device(tp_to_dev(tp), dma, len,
-					   DMA_TO_DEVICE);
+					   DMA_BIDIRECTIONAL);
 		tx_info->len = len | R8169_TX_IS_XDP | R8169_TX_XDP_PP;
 	}
 
@@ -4795,9 +4894,9 @@ static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp, int budget
 		unsigned int pkt_size, entry = tp->cur_rx % NUM_RX_DESC;
 		struct RxDesc *desc = tp->RxDescArray + entry;
 		unsigned int headroom = R8169_RX_HEADROOM;
-		struct page *page;
+		struct page *page, *new_page;
 		struct sk_buff *skb;
-		u32 status;
+		u32 status, opts2;
 
 		status = le32_to_cpu(READ_ONCE(desc->opts1));
 		if (status & DescOwn)
@@ -4809,12 +4908,31 @@ static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp, int budget
 		 */
 		dma_rmb();
 
-		/* A consumed descriptor whose refill failed has no page and
-		 * stale status; wait for rtl_rx_refill() to re-arm it. */
+		/* A descriptor without a page (hole left by a failed
+		 * re-arm in rtl_reset_work()) has stale status; wait for
+		 * rtl_rx_refill() to plug it. */
 		page = tp->Rx_databuff[entry];
 		if (unlikely(!page))
 			break;
-		tp->Rx_databuff[entry] = NULL;
+
+		/* Capture everything we still need from the descriptor
+		 * before re-arming it below: once DescOwn is set the HW
+		 * may overwrite it at any time. */
+		opts2 = le32_to_cpu(desc->opts2);
+
+		/* Re-arm the descriptor with a fresh page before this one
+		 * is consumed.  If the pool is exhausted, drop the frame
+		 * and keep the current page on the ring: losing one frame
+		 * is preferable to a refill hole, which would leave RX
+		 * dead on a quiet link (no RX interrupt ever fires for an
+		 * empty ring, and only TX activity would retry refill). */
+		new_page = rtl8169_alloc_rx_data(tp, desc);
+		if (unlikely(!new_page)) {
+			dev->stats.rx_dropped++;
+			rtl8169_mark_to_asic(desc);
+			continue;
+		}
+		tp->Rx_databuff[entry] = new_page;
 
 		if (unlikely(status & RxRES)) {
 			if (net_ratelimit())
@@ -4918,7 +5036,7 @@ static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp, int budget
 		rtl8169_rx_csum(skb, status);
 		skb->protocol = eth_type_trans(skb, dev);
 
-		rtl8169_rx_vlan_tag(desc, skb);
+		rtl8169_rx_vlan_tag(opts2, skb);
 
 		if (skb->pkt_type == PACKET_MULTICAST)
 			dev->stats.multicast++;
@@ -5520,6 +5638,8 @@ static int r8169_mdio_write_reg(struct mii_bus *mii_bus, int phyaddr,
 	return 0;
 }
 
+/* The mii_bus C45 callbacks were only added in 6.3; see r8169_mdio_register(). */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,3,0)
 static int r8169_mdio_read_reg_c45(struct mii_bus *mii_bus, int addr,
 				   int devnum, int regnum)
 {
@@ -5546,6 +5666,7 @@ static int r8169_mdio_write_reg_c45(struct mii_bus *mii_bus, int addr,
 
 	return 0;
 }
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,3,0) */
 
 static int r8169_mdio_register(struct rtl8169_private *tp)
 {
@@ -5577,10 +5698,16 @@ static int r8169_mdio_register(struct rtl8169_private *tp)
 	new_bus->read = r8169_mdio_read_reg;
 	new_bus->write = r8169_mdio_write_reg;
 
+	/* The mii_bus C45 callbacks were only added in 6.3.  Upstream r8169
+	 * had no C45 support at all before that, so mirroring it here keeps
+	 * older kernels at exactly the behaviour they always had.
+	 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,3,0)
 	if (tp->mac_version >= RTL_GIGA_MAC_VER_40) {
 		new_bus->read_c45 = r8169_mdio_read_reg_c45;
 		new_bus->write_c45 = r8169_mdio_write_reg_c45;
 	}
+#endif
 
 	ret = devm_mdiobus_register(&pdev->dev, new_bus);
 	if (ret)
@@ -5874,7 +6001,9 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 				  NETDEV_XDP_ACT_REDIRECT |
 				  NETDEV_XDP_ACT_NDO_XMIT);
 
-	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+	rc = OOT_SET_PCPU_TSTATS(dev, &pdev->dev);
+	if (rc)
+		return rc;
 
 	netdev_sw_irq_coalesce_default_on(dev);
 
@@ -5885,7 +6014,7 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 		rtl_set_d3_pll_down(tp, true);
 	} else {
 		rtl_set_d3_pll_down(tp, false);
-		dev->ethtool->wol_enabled = 1;
+		oot_netdev_wol_enabled(dev) = 1;
 	}
 
 	jumbo_max = rtl_jumbo_max(tp);

@@ -1,9 +1,11 @@
 Source: genet-xdp-dkms
 Section: kernel
 Priority: optional
-Maintainer: Sascha <sascha@localhost>
-Build-Depends: debhelper-compat (= 13), dkms
+Maintainer: Sascha Ittner <sascha.ittner@modusoft.de>
+Build-Depends: debhelper-compat (= 13), dkms, dh-dkms
 Standards-Version: 4.6.2
+Rules-Requires-Root: no
+Homepage: https://github.com/stratuMAK/xdp-backports
 
 Package: genet-xdp-dkms
 Architecture: all

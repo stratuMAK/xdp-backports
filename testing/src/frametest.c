@@ -254,7 +254,8 @@ static void usage(void)
 "           -n COUNT         number of frames (default: until -t or Ctrl-C)\n"
 "           -p PPS           rate limit (default 1000)\n"
 "  all:     -t SECONDS       stop after SECONDS\n"
-"exit code: 0 = clean, 1 = corruption seen, 2 = loss seen (echo mode)\n",
+"exit code: 0 = clean, 1 = corruption seen, 2 = loss seen (echo mode)\n"
+"           or usage error, 3 = rx mode received no test frames\n",
 		MIN_FRAME);
 	exit(2);
 }
@@ -287,10 +288,17 @@ int main(int argc, char **argv)
 			}
 			have_dst = 1;
 			break;
-		case 's':
-			if (sscanf(optarg, "%d:%d", &size_min, &size_max) == 1)
+		case 's': {
+			int n = sscanf(optarg, "%d:%d", &size_min, &size_max);
+
+			if (n < 1) {
+				fprintf(stderr, "bad size range: %s\n", optarg);
+				return 2;
+			}
+			if (n == 1)
 				size_max = size_min;
 			break;
+		}
 		case 'n': count = atoll(optarg); break;
 		case 'p': pps = atoi(optarg); break;
 		case 't': secs = atoi(optarg); break;
@@ -337,7 +345,14 @@ int main(int argc, char **argv)
 			}
 		}
 		print_stats("rx final", &st, 0);
-		return st.corrupt ? 1 : 0;
+		if (st.corrupt)
+			return 1;
+		if (!st.rcvd) {
+			fprintf(stderr,
+				"rx: FAIL - no test frames received at all\n");
+			return 3;
+		}
+		return 0;
 	}
 
 	if (strcmp(mode, "tx") && !is_echo)
