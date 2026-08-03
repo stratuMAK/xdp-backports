@@ -1333,8 +1333,9 @@ static void macb_tx_error_task(struct work_struct *work)
 		skb = tx_skb->skb;
 
 		if (ctrl & MACB_BIT(TX_USED)) {
-			/* skb is set for the last buffer of the frame */
-			while (!skb) {
+			/* skb/xdpf are set for the last buffer of the frame
+			 * (XDP frames are single-descriptor) */
+			while (!skb && !tx_skb->xdpf) {
 				macb_tx_unmap(bp, tx_skb, 0);
 				tail++;
 				tx_skb = macb_tx_skb(queue, tail);
@@ -1345,15 +1346,24 @@ static void macb_tx_error_task(struct work_struct *work)
 			 * since it's the only one written back by the hardware
 			 */
 			if (!(ctrl & MACB_BIT(TX_BUF_EXHAUSTED))) {
-				netdev_vdbg(bp->dev, "txerr skb %u (data %p) TX complete\n",
-					    macb_tx_ring_wrap(bp, tail),
-					    skb->data);
-				bp->dev->stats.tx_packets++;
-				queue->stats.tx_packets++;
-				packets++;
-				bp->dev->stats.tx_bytes += skb->len;
-				queue->stats.tx_bytes += skb->len;
-				bytes += skb->len;
+				if (skb) {
+					netdev_vdbg(bp->dev, "txerr skb %u (data %p) TX complete\n",
+						    macb_tx_ring_wrap(bp, tail),
+						    skb->data);
+					bp->dev->stats.tx_packets++;
+					queue->stats.tx_packets++;
+					packets++;
+					bp->dev->stats.tx_bytes += skb->len;
+					queue->stats.tx_bytes += skb->len;
+					bytes += skb->len;
+				} else if (tx_skb->xdpf) {
+					bp->dev->stats.tx_packets++;
+					queue->stats.tx_packets++;
+					packets++;
+					bp->dev->stats.tx_bytes += tx_skb->size;
+					queue->stats.tx_bytes += tx_skb->size;
+					bytes += tx_skb->size;
+				}
 			}
 		} else {
 			/* "Buffers exhausted mid-frame" errors may only happen
@@ -1465,8 +1475,11 @@ static int macb_tx_complete(struct macb_queue *queue, int budget)
 
 		/* Process all buffers of the current transmitted frame */
 		for (;; tail++) {
+			struct xdp_frame *xdpf;
+
 			tx_skb = macb_tx_skb(queue, tail);
 			skb = tx_skb->skb;
+			xdpf = tx_skb->xdpf;
 
 			/* First, update TX stats if needed */
 			if (skb) {
@@ -1483,16 +1496,26 @@ static int macb_tx_complete(struct macb_queue *queue, int budget)
 				queue->stats.tx_bytes += skb->len;
 				packets++;
 				bytes += skb->len;
+			} else if (xdpf) {
+				bp->dev->stats.tx_packets++;
+				queue->stats.tx_packets++;
+				bp->dev->stats.tx_bytes += tx_skb->size;
+				queue->stats.tx_bytes += tx_skb->size;
+				packets++;
+				bytes += tx_skb->size;
 			}
 
 			/* Now we can safely release resources */
 			macb_tx_unmap(bp, tx_skb, budget);
 
-			/* skb is set only for the last buffer of the frame.
-			 * WARNING: at this point skb has been freed by
+			/* skb/xdpf are set only for the last buffer of the
+			 * frame (XDP frames are single-descriptor); without
+			 * this termination the loop would walk into ring
+			 * entries it does not own.
+			 * WARNING: at this point both have been freed by
 			 * macb_tx_unmap().
 			 */
-			if (skb)
+			if (skb || xdpf)
 				break;
 		}
 	}
@@ -1515,9 +1538,15 @@ static int macb_tx_complete(struct macb_queue *queue, int budget)
 	return packets;
 }
 
+/* Offset of the frame within an RX page.  It is baked into the RX
+ * descriptor buffer address, whose bits [1:0] are the RX_USED/RX_WRAP
+ * flags, so it must stay 4-byte aligned -- which is why GEM runs with
+ * RBOF = 0 and no NET_IP_ALIGN adjustment (see macb_init_hw()); like
+ * other XDP drivers, eth data is not IP-aligned.
+ */
 static unsigned int gem_rx_page_offset(void)
 {
-	return XDP_PACKET_HEADROOM + NET_IP_ALIGN;
+	return XDP_PACKET_HEADROOM;
 }
 
 static unsigned int gem_rx_page_alloc_size(struct macb *bp)
@@ -1660,6 +1689,18 @@ static int gem_rx(struct macb_queue *queue, struct napi_struct *napi,
 		len = ctrl & bp->rx_frm_len_mask;
 
 		netdev_vdbg(bp->dev, "gem_rx %u (len %u)\n", entry, len);
+
+		/* The frame length mask allows more than the buffer holds
+		 * (0x3FFF with the JUMBO cap); bound it before it sizes the
+		 * CPU sync and the xdp_buff/skb. */
+		if (unlikely(!len || len > bp->rx_buffer_size)) {
+			netdev_err(bp->dev, "bogus Rx frame length %u\n", len);
+			bp->dev->stats.rx_errors++;
+			bp->dev->stats.rx_length_errors++;
+			queue->stats.rx_dropped++;
+			page_pool_put_full_page(queue->page_pool, page, true);
+			continue;
+		}
 
 		page_pool_dma_sync_for_cpu(queue->page_pool, page, 0, len);
 		if (prog) {
@@ -2676,7 +2717,12 @@ static struct macb_queue *macb_xdp_tx_queue(struct macb *bp)
 
 static void macb_xdp_kick_tx(struct macb *bp, struct macb_queue *queue)
 {
-	spin_lock(&bp->lock);
+	unsigned long flags;
+
+	/* bp->lock is taken by the hardirq handler (macb_interrupt); the
+	 * callers run with IRQs enabled, so a plain spin_lock would
+	 * deadlock against a MAC interrupt on this CPU. */
+	spin_lock_irqsave(&bp->lock, flags);
 	macb_tx_lpi_wake(bp);
 
 	if (macb_readl(bp, TSR) & MACB_BIT(TGO))
@@ -2684,7 +2730,7 @@ static void macb_xdp_kick_tx(struct macb *bp, struct macb_queue *queue)
 
 	macb_writel(bp, NCR, macb_readl(bp, NCR) | MACB_BIT(TSTART));
 	(void)macb_readl(bp, NCR);
-	spin_unlock(&bp->lock);
+	spin_unlock_irqrestore(&bp->lock, flags);
 }
 
 static int macb_xdp_queue_one(struct macb *bp, struct macb_queue *queue,
@@ -2694,12 +2740,41 @@ static int macb_xdp_queue_one(struct macb *bp, struct macb_queue *queue,
 	struct macb_dma_desc *desc, *next_desc;
 	unsigned int entry, next_entry;
 	dma_addr_t mapping;
+	bool nocrc = false;
 	unsigned int len;
 
 	if (unlikely(xdp_frame_has_frags(xdpf)))
 		return -EOPNOTSUPP;
 
 	len = xdpf->len;
+
+	/* Mirror macb_pad_and_fcs(): with TX checksum offload enabled the
+	 * csum engine mangles padded runt frames (Zynq erratum), so frames
+	 * that do not use the offload -- XDP frames never do -- get SW
+	 * padding and FCS in the frame tailroom, and TX_NOCRC tells the
+	 * MAC to leave the frame alone. */
+	if (bp->dev->features & NETIF_F_HW_CSUM) {
+		unsigned int padlen = len < ETH_ZLEN ? ETH_ZLEN - len : 0;
+		u8 *tail = (u8 *)xdpf->data + len;
+		u32 fcs;
+
+		if (unlikely((void *)tail + padlen + ETH_FCS_LEN >
+			     (void *)xdpf + xdpf->frame_sz -
+			     SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))
+			return -EINVAL;
+
+		memset(tail, 0, padlen);
+		fcs = crc32_le(~0, xdpf->data, len + padlen);
+		fcs = ~fcs;
+		tail += padlen;
+		tail[0] = fcs		& 0xff;
+		tail[1] = (fcs >> 8)	& 0xff;
+		tail[2] = (fcs >> 16)	& 0xff;
+		tail[3] = (fcs >> 24)	& 0xff;
+		len += padlen + ETH_FCS_LEN;
+		nocrc = true;
+	}
+
 	if (unlikely(!len || len > bp->max_tx_length))
 		return -EINVAL;
 
@@ -2723,8 +2798,10 @@ static int macb_xdp_queue_one(struct macb *bp, struct macb_queue *queue,
 	if (dma_map) {
 		mapping = dma_map_single(&bp->pdev->dev, xdpf->data, len,
 					 DMA_TO_DEVICE);
-		if (dma_mapping_error(&bp->pdev->dev, mapping))
+		if (dma_mapping_error(&bp->pdev->dev, mapping)) {
+			tx_skb->xdpf = NULL;
 			return -ENOMEM;
+		}
 		tx_skb->mapping = mapping;
 	} else {
 		struct page *page = virt_to_head_page(xdpf->data);
@@ -2733,6 +2810,10 @@ static int macb_xdp_queue_one(struct macb *bp, struct macb_queue *queue,
 		page_offset = (unsigned long)xdpf->data -
 			      (unsigned long)page_address(page);
 		mapping = page_pool_get_dma_addr(page) + page_offset;
+		/* The BPF program modified the packet in the CPU cache;
+		 * write it back before the device reads the page. */
+		dma_sync_single_for_device(&bp->pdev->dev, mapping, len,
+					   DMA_BIDIRECTIONAL);
 		/* RX page_pool pages are already DMA-mapped; keep mapping at 0
 		 * so macb_tx_unmap() skips dma_unmap_single() and hands the
 		 * frame back through xdp_return_frame().
@@ -2747,6 +2828,7 @@ static int macb_xdp_queue_one(struct macb *bp, struct macb_queue *queue,
 	macb_set_addr(bp, desc, mapping);
 	wmb();
 	desc->ctrl = len | MACB_BIT(TX_LAST) |
+		     (nocrc ? MACB_BIT(TX_NOCRC) : 0) |
 		     (entry == bp->tx_ring_size - 1 ? MACB_BIT(TX_WRAP) : 0);
 
 	queue->tx_head++;
@@ -2756,6 +2838,10 @@ static int macb_xdp_queue_one(struct macb *bp, struct macb_queue *queue,
 	return 0;
 }
 
+/* Transmit an XDP_TX frame.  Returns nonzero only if the xdp_buff was NOT
+ * consumed (conversion failure) and the caller still owns the buffer; once
+ * converted, the frame is either queued or freed here.
+ */
 static int macb_xdp_xmit_back(struct macb *bp, struct xdp_buff *xdp)
 {
 	struct macb_queue *queue = macb_xdp_tx_queue(bp);
@@ -2771,8 +2857,12 @@ static int macb_xdp_xmit_back(struct macb *bp, struct xdp_buff *xdp)
 	ret = macb_xdp_queue_one(bp, queue, xdpf, false);
 	spin_unlock_irqrestore(&queue->tx_ptr_lock, flags);
 	if (ret) {
+		/* The frame owns the page now; freeing it here and also
+		 * reporting failure would let the caller free the page a
+		 * second time via xdp_return_buff(). */
 		xdp_return_frame(xdpf);
-		return ret;
+		bp->dev->stats.tx_dropped++;
+		return 0;
 	}
 
 	macb_xdp_kick_tx(bp, queue);
@@ -3042,14 +3132,17 @@ static int gem_alloc_rx_buffers(struct macb *bp)
 			.pool_size = bp->rx_ring_size,
 			.nid = dev_to_node(&bp->pdev->dev),
 			.dev = &bp->pdev->dev,
-			.napi = &queue->napi_rx,
-			.dma_dir = DMA_FROM_DEVICE,
+			OOT_PAGE_POOL_NAPI_INIT(&queue->napi_rx)
+			/* BIDIRECTIONAL: XDP_TX transmits straight from
+			 * pool pages, so device-direction syncs on this
+			 * mapping must be legal. */
+			.dma_dir = DMA_BIDIRECTIONAL,
 			.max_len = bp->rx_buffer_size,
 			.offset = gem_rx_page_offset(),
-			.netdev = bp->dev,
-			.queue_idx = q,
 			.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
 		};
+
+		OOT_PAGE_POOL_SET_NETDEV(&pp_params, bp->dev);
 
 		page_pool = page_pool_create(&pp_params);
 		if (IS_ERR(page_pool)) {
@@ -3397,7 +3490,12 @@ static void macb_init_hw(struct macb *bp)
 	macb_set_hwaddr(bp);
 
 	config = macb_mdc_clk_div(bp);
-	config |= MACB_BF(RBOF, NET_IP_ALIGN);	/* Make eth data aligned */
+	/* GEM page_pool RX needs RBOF = 0: the frame offset is baked into
+	 * the descriptor buffer address (gem_rx_page_offset()), which must
+	 * stay 4-byte aligned as its low bits are the RX_USED/RX_WRAP
+	 * flags. */
+	if (!macb_is_gem(bp))
+		config |= MACB_BF(RBOF, NET_IP_ALIGN);	/* Make eth data aligned */
 	config |= MACB_BIT(DRFCS);		/* Discard Rx FCS */
 	if (bp->caps & MACB_CAPS_JUMBO)
 		config |= MACB_BIT(JFRAME);	/* Enable jumbo frames */
@@ -5351,6 +5449,12 @@ static int macb_init(struct platform_device *pdev)
 		dev->hw_features |= NETIF_F_HW_TC;
 
 	dev->features = dev->hw_features;
+
+	/* XDP is implemented for GEM only */
+	if (macb_is_gem(bp))
+		OOT_SET_XDP_FEATURES(dev, NETDEV_XDP_ACT_BASIC |
+					  NETDEV_XDP_ACT_REDIRECT |
+					  NETDEV_XDP_ACT_NDO_XMIT);
 
 	/* Check RX Flow Filters support.
 	 * Max Rx flows set by availability of screeners & compare regs:

@@ -482,6 +482,8 @@ struct enet_cb {
 	DEFINE_DMA_UNMAP_ADDR(dma_addr);
 	DEFINE_DMA_UNMAP_LEN(dma_len);
 	bool is_xdp;
+	bool xdp_map;	/* TX: xdpf was dma_map_single()d (ndo_xdp_xmit),
+			 * not page_pool-backed (XDP_TX) */
 };
 
 /* power management mode */

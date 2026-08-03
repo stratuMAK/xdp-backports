@@ -101,6 +101,24 @@ EtherCAT master using the `xdp-native` transport.
 - Intel I219-LM (x86_64), kernel 6.1-rt
 - 3 EtherCAT slaves via native XDP transport
 
+## Known limitations
+
+The RX path (page_pool + XDP redirect, as used by the AF_XDP EtherCAT
+transport in copy mode) is the field-tested path on all drivers.  The
+XDP TX paths (`XDP_TX` and redirect *into* these devices via
+`ndo_xdp_xmit`) are code-reviewed and fixed but have seen less runtime
+exposure.
+
+- **macb**: GEM RX runs with a zero receive-buffer offset (RBOF) and
+  non-IP-aligned eth data, like other XDP drivers; on
+  `NET_IP_ALIGN != 0` architectures (32-bit ARM) this builds and is
+  believed structurally correct, but has never been runtime-tested
+  there.
+
+Note that `dev->xdp_features` does not gate native program attach
+(`ndo_bpf` alone decides that); it is required for these devices to be
+valid `XDP_REDIRECT` *targets* and for correct capability reporting.
+
 ## Adding more drivers
 
 Contributions welcome! The general pattern is:
