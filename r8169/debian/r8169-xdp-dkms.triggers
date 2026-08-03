@@ -1,0 +1,7 @@
+# The initramfs embeds a copy of /etc/modprobe.d and, with the Debian default
+# MODULES=most, a copy of every net driver. Without this trigger the stale
+# image would keep loading the in-tree driver from early boot -- it claims the
+# device, and the _xdp module can then no longer bind to it. dkms itself does
+# not rebuild the initramfs (REMAKE_INITRD is deprecated); it only works out
+# on kernel upgrades, where /etc/kernel/postinst.d ordering covers it.
+activate-noawait update-initramfs

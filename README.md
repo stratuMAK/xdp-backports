@@ -119,6 +119,12 @@ sudo dpkg -r macb-xdp-dkms
 ```
 
 Each package blacklists the matching in-tree module via `/etc/modprobe.d/`.
+Because the initramfs carries its own copy of `/etc/modprobe.d` (and, with
+Debian's default `MODULES=most`, of every net driver), the packages activate
+the `update-initramfs` dpkg trigger — otherwise the stale image would keep
+loading the in-tree driver at early boot, where it claims the device and the
+`_xdp` module can no longer bind. A reboot is needed for the swap to take
+effect on an interface that is already up.
 
 ### Versioning
 

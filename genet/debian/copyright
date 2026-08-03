@@ -1,8 +1,28 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: genet-xdp
 Source: https://github.com/stratuMAK/xdp-backports
-License: GPL-2.0
 
 Files: *
-Copyright: Broadcom Corporation
-License: GPL-2.0
+Copyright: Copyright (c) 2014-2025 Broadcom
+           Copyright (C) 2026 Sascha Ittner <sascha.ittner@modusoft.de>
+License: GPL-2
+Comment: The upstream holders are those named in the driver sources this is
+ derived from; the last entry covers the XDP backport and the compat layer
+ shipped alongside it.
+
+Files: debian/*
+Copyright: Copyright (C) 2026 Sascha Ittner <sascha.ittner@modusoft.de>
+License: GPL-2
+
+License: GPL-2
+ This program is free software; you can redistribute it and/or modify
+ it under the terms of the GNU General Public License version 2 as
+ published by the Free Software Foundation.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU General Public License for more details.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in "/usr/share/common-licenses/GPL-2".

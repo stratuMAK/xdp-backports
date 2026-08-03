@@ -77,6 +77,15 @@ for d in "${DRIVERS[@]}"; do
 
 	compgen -G "$tmp$src/$d/*.c" > /dev/null || fail "no .c sources under $src/$d/"
 
+	# The initramfs carries its own copy of /etc/modprobe.d, so without this
+	# trigger the blacklist does not reach early boot and the in-tree driver
+	# still claims the device there. Silent breakage, hence checked here.
+	ctrl="$(mktemp -d)"
+	dpkg-deb -e "$deb" "$ctrl"
+	grep -qx 'activate-noawait update-initramfs' "$ctrl/triggers" 2>/dev/null \
+		|| fail "missing 'activate-noawait update-initramfs' trigger"
+	rm -rf "$ctrl"
+
 	# Templates and Kbuild leftovers must not leak into the package.
 	if compgen -G "$tmp$src/$d/*.in" > /dev/null; then
 		fail "*.in template shipped in package"

@@ -1,7 +1,7 @@
 Source: e1000e-xdp-dkms
 Section: kernel
 Priority: optional
-Maintainer: Sascha <sascha@localhost>
+Maintainer: Sascha Ittner <sascha.ittner@modusoft.de>
 Build-Depends: debhelper-compat (= 13), dkms, dh-dkms
 Standards-Version: 4.6.2
 Rules-Requires-Root: no
