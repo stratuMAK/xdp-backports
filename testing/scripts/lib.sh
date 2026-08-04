@@ -53,12 +53,30 @@ dmesg_check() {
 	return 0
 }
 
+# Fresh attach: fails if a program is already attached.  iproute2 sets
+# XDP_FLAGS_UPDATE_IF_NOEXIST unless it is run as "ip -force", so the
+# kernel rejects this with "XDP program already attached" whenever
+# something is still loaded.  That strictness is wanted here - it turns
+# a leftover or a failed detach into a visible error instead of a
+# silent overwrite.
 xdp_attach() { # iface obj
 	ip link set dev "$1" xdp obj "$TESTDIR/bpf/$2" sec xdp ||
 		die "native XDP attach of $2 on $1"
 }
 
-xdp_detach() { ip link set dev "$1" xdp off 2>/dev/null || true; }
+# Replace the running program in place (no detach in between).  Needs
+# "ip -force" to drop XDP_FLAGS_UPDATE_IF_NOEXIST; the mode stays what
+# it was, the kernel refuses a mode change here.
+xdp_replace() { # iface obj
+	ip -force link set dev "$1" xdp obj "$TESTDIR/bpf/$2" sec xdp ||
+		die "native XDP replace by $2 on $1"
+}
+
+xdp_detach() { # iface
+	ip link set dev "$1" xdp off || die "XDP detach on $1"
+	[ "$(xdp_mode "$1")" = none ] ||
+		die "XDP still attached on $1 after detach"
+}
 
 xdp_mode() { # iface -> prints driver|generic|none
 	ip -d link show dev "$1" | grep -q " xdpgeneric " && { echo generic; return; }
