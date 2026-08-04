@@ -20,7 +20,9 @@ fi
 for i in $(seq 1 "$ITER"); do
 	xdp_attach "$IFACE" xdp_pass.bpf.o
 	[ "$(xdp_mode "$IFACE")" = driver ] || die "iteration $i: not in driver mode"
-	xdp_attach "$IFACE" xdp_echo.bpf.o   # replace in place
+	xdp_replace "$IFACE" xdp_echo.bpf.o  # swap program, no detach
+	[ "$(xdp_mode "$IFACE")" = driver ] ||
+		die "iteration $i: not in driver mode after swap"
 	xdp_detach "$IFACE"
 	printf '\rattach/detach %d/%d' "$i" "$ITER"
 done
