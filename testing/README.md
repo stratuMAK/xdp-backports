@@ -87,19 +87,89 @@ loss at high pps is acceptable; corruption is not).
 original genet bug fired every 2–8 min, so 2 h gives comfortable
 margin; overnight for a certification run.
 
-### T3j — Jumbo / MTU-change variant (e1000e only)
+### T3j — MTU / packet-split matrix (e1000e only)
 
-Exercises the jumbo cleaner (offset fixes, EOP gating) and the
-packet-split bypass: on 4K-page x86 the jumbo cleaner is only selected
-when a program is attached (PS is forced off then).
+XDP here is fenced to single-buffer frames, and the fence has two
+halves that must both hold: `e1000e_xdp()` refuses to attach when the
+RX ring is in packet-split (PS) mode or when the MTU is above 1518
+(`ETH_FRAME_LEN + ETH_FCS_LEN`), and `e1000_change_mtu()` refuses to
+go above 1518 while a program is attached.  Inside the fence the live
+path is the **1501–1518 window**: there `e1000_setup_rctl()` would pick
+PS (LPE is set, `pages == 1`), and an attached program forces
+`rx_ps_pages = 0` so the page_pool cleaner keeps the ring — that is the
+PS bypass this test has to prove.
 
-* DUT: attach `xdp_pass`, then `ip link set dev $IFACE mtu 2500`
-  (peer MTU likewise); run T3 with `-s 1000:2400 -t 600`.
-* Then change MTU **while attached and under load**: 2500 → 1500 →
-  9000 → 1500.  Repeat a short T3 at each step.
+Ordering matters: PS state is only recomputed on a ring reconfigure, so
+a program can *only* enter the window by being attached at MTU 1500 and
+having the MTU raised afterwards.
 
-**Pass:** `corrupt=0` at every MTU; frames > 1514 arrive intact (proves
-XDP still active, i.e. PS-mode did not silently take over).
+Set the peer MTU along with the DUT's in every step below.
+
+1. **Fence, attach side.** With no program attached:
+
+   ```bash
+   ip link set dev $IFACE mtu 9000
+   ip link set dev $IFACE xdp obj bpf/xdp_pass.bpf.o sec xdp   # must fail
+   ip link set dev $IFACE mtu 1504
+   ip link set dev $IFACE xdp obj bpf/xdp_pass.bpf.o sec xdp   # must fail
+   ```
+
+   Both must be refused with `Error: e1000e_xdp: XDP not supported with
+   packet-split RX mode` (EOPNOTSUPP).  On 4K-page hosts every MTU
+   above 1500 is a PS MTU, so this is the message that fires; the
+   `XDP not supported at jumbo MTU` message is only reachable where PS
+   is off (PAGE_SIZE > 16K) — see the coverage gaps.
+
+2. **Fence, MTU side.**  Back at MTU 1500, attach `xdp_pass`, start a
+   T3 stream, then under load:
+
+   ```bash
+   ip link set dev $IFACE mtu 2500     # must fail
+   ip link set dev $IFACE mtu 9000     # must fail
+   ```
+
+   Both must be refused (EINVAL, `MTU > 1518 not supported with an XDP
+   program attached.` in dmesg), the MTU must still read 1500, the
+   stream must keep running clean and `ip -d link` must still show
+   driver-mode `xdp`.
+
+3. **PS bypass (the live path).**  With `xdp_pass` attached at MTU
+   1500, raise into the window under load and run the integrity
+   stream at each stop:
+
+   ```bash
+   ip link set dev $IFACE mtu 1504     # peer likewise
+   # PEER: ./frametest tx -i $PEERIF -d $DUTMAC -s 34:1518 -p 5000 -t 300
+   ip link set dev $IFACE mtu 1518
+   # PEER: ./frametest tx -i $PEERIF -d $DUTMAC -s 34:1532 -p 5000 -t 300
+   ```
+
+   Then prove positively that PS did *not* take over: swap the program
+   for `xdp_drop` (`ip -force link set dev $IFACE xdp obj
+   bpf/xdp_drop.bpf.o sec xdp`) and re-run the peer's tx while
+   `./frametest rx -i $IFACE` runs on the DUT — the DUT must receive
+   **zero** 0x88B5 frames.  The PS cleaner has no XDP call site at all,
+   so any frame arriving here means the bypass failed.
+
+4. **MTU churn while attached and under load.**  With `xdp_pass`
+   attached and a T3 stream running, cycle 1500 → 1504 → 1518 → 1500
+   five times (this is a full ring teardown/refill with a program
+   attached).  Driver mode and `corrupt=0` after every step.
+
+5. **Jumbo without XDP (PS-path regression).**  Detach, `mtu 9000` on
+   both sides, run T3 with `-s 1000:9000 -t 600`, then return to 1500.
+   The fork's page_pool RX work must not have disturbed the legacy PS
+   cleaner, which is what jumbo traffic actually uses on this hardware.
+
+**Pass:** both fences refuse cleanly (no oops, interface fully usable
+afterwards), `corrupt=0` in every stream, `xdp_drop` really drops in
+the window, driver mode retained across all MTU changes, dmesg clean.
+
+**Note (expected, not a bug):** after a detach inside the window the
+ring stays in the bypassed non-PS configuration until the next
+reconfigure, so an immediate re-attach at MTU 1504 succeeds.  After
+`ip link set dev $IFACE down; ... up` or any MTU change without a
+program, PS is back and step 1's refusal applies again.
 
 ### T4 — XDP_DROP stress ⚠
 
@@ -343,7 +413,7 @@ independent and can run on a separate day (it reconfigures addresses).
 | 8b7e885 | genet TSB, TX lock, unmap, double-free | T5 on RPi4 (pre-fix: 100 % mangled echoes), T8 |
 | 7ee1be2 + per-driver | xdp_features advertisement | T2, T8 (trafficgen needs NDO_XMIT) |
 | d469a05 | r8169 sync/max_len/cur_tx barrier/skb=NULL/NULL-page/padding/ENETDOWN/rxq-unreg/len clamp | T3, T5 (runts; XDP-only completions hit the skb=NULL path), T5-concurrency (barrier), T8, T9 |
-| 7998ed7 | e1000e sync/EOP-hoist/jumbo offsets/PS bypass/pad17/DOWN check | T3, T3j, T5 (runts), T8 |
+| 7998ed7 | e1000e sync/EOP-hoist/jumbo offsets/PS bypass/pad17/DOWN check | T3, T3j (PS bypass + both MTU fences), T5 (runts), T8; the jumbo-cleaner offsets are not reachable on 4K-page hosts — see gaps |
 | 723a687 | macb completion-loop lockup, kick_tx deadlock, sync-for-device, double-free, BQL, len clamp | T5 run 1 (lockup), T5-concurrency (deadlock, probabilistic), T5/T6 (sync-for-device: corrupt echoes), post-T5 ping (BQL) |
 | 1a7458d | e1000e TX completion via NAPI | T10 |
 | 5d0ec9c | macb pad+soft-FCS+TX_NOCRC | T5 runt sweep on RPi5; T11 csum-off/on pair covers both branches |
@@ -357,6 +427,14 @@ independent and can run on a separate day (it reconfigures addresses).
   ARM *kernel* with a GEM — the Pi 5 has none.  Only armhf
   *build* coverage (via the RPi4 32-bit kernel machine) is possible
   with current hardware.
+* **e1000e jumbo cleaner** (`e1000_clean_jumbo_rx_irq`: multi-segment
+  offsets, EOP gating): not reachable on any machine in the matrix.
+  With no program attached, `e1000_setup_rctl()` picks packet-split for
+  every MTU > 1500 as long as `PAGE_SIZE <= 16384`, and a program can
+  never be attached above MTU 1518 — so the chained-buffer cleaner only
+  runs on hosts with PAGE_SIZE > 16K.  T3j step 5 covers jumbo traffic
+  on the PS path instead; the jumbo cleaner itself stays untested until
+  such a host exists (a 64K-page arm64 box with an e1000e NIC).
 * **r8169 short-frame padding**: only exercised if the rev-19 card's
   `mac_version` is 34 or ≥ 61 (record it during T1).
 * **e1000e 82583** and MSI-X on PCH parts: hardware doesn't exist /
