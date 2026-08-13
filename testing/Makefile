@@ -13,8 +13,8 @@ MULTIARCH := $(shell $(CC) -dumpmachine)
 BPF_CFLAGS := -O2 -g -Wall -target bpf -I/usr/include/$(MULTIARCH)
 
 BPF_OBJS := bpf/xdp_pass.bpf.o bpf/xdp_drop.bpf.o \
-            bpf/xdp_echo.bpf.o bpf/xdp_xsk.bpf.o
-TOOLS := frametest xsk_echo
+            bpf/xdp_echo.bpf.o bpf/xdp_xsk.bpf.o bpf/xdp_redirect_self.bpf.o
+TOOLS := frametest xsk_echo redirect_self
 
 all: $(BPF_OBJS) $(TOOLS)
 
@@ -26,6 +26,9 @@ frametest: src/frametest.c
 
 xsk_echo: src/xsk_echo.c
 	$(CC) $(CFLAGS) -o $@ $< -lxdp -lbpf
+
+redirect_self: src/redirect_self.c
+	$(CC) $(CFLAGS) -o $@ $< -lbpf
 
 clean:
 	rm -f $(BPF_OBJS) $(TOOLS)

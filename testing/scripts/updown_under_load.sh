@@ -48,10 +48,24 @@ dmesg_baseline
 # Pre-flight: the generator must survive with the link up, otherwise
 # the whole test would flap an idle link and "pass" vacuously.
 # GNU timeout exits 124 iff the command was still running at the limit.
-timeout 2 xdp-trafficgen udp "$IFACE" --dst-mac "$DSTMAC" \
-	--dst-addr fe80::2 --pps 50000 >/dev/null 2>&1
-[ $? -eq 124 ] || die \
-	"xdp-trafficgen exits immediately on $IFACE (run it by hand to see why) - no load would be applied"
+preflight_out=$(timeout 2 xdp-trafficgen udp "$IFACE" --dst-mac "$DSTMAC" \
+	--dst-addr fe80::2 2>&1 >/dev/null)
+preflight_rc=$?
+if [ "$preflight_rc" -ne 124 ]; then
+	# xdp-trafficgen's bundled xdp_sample skeleton loads a tp_btf
+	# program against the xdp_redirect_map_err tracepoint, which
+	# upstream removed from the kernel in 2025 (merged into
+	# xdp_redirect_err).  Any xdp-tools build older than that fix
+	# (e.g. Debian's 1.5.4) then fails to load on any kernel new
+	# enough to have dropped it -- a tool/kernel version mismatch,
+	# unrelated to the driver under test.  SKIP instead of
+	# misreporting FAIL; use updown_under_load_selfgen.sh instead.
+	if printf '%s\n' "$preflight_out" | grep -q "xdp_redirect_map_err"; then
+		echo "SKIP: xdp-trafficgen can't load (kernel dropped the xdp_redirect_map_err tracepoint xdp-tools still probes for) - use updown_under_load_selfgen.sh instead" >&2
+		exit 0
+	fi
+	die "xdp-trafficgen exits immediately on $IFACE (run it by hand to see why) - no load would be applied"
+fi
 
 # Generator loop in its own session/process group (setsid), so the EXIT
 # trap can kill trafficgen itself and not only the wrapper shell.
@@ -67,7 +81,7 @@ setsid bash -c '
 	while [ ! -e "$stopfile" ]; do
 		t0=$SECONDS
 		xdp-trafficgen udp "$iface" --dst-mac "$dstmac" \
-			--dst-addr fe80::2 --pps 50000 >/dev/null 2>&1
+			--dst-addr fe80::2 >/dev/null 2>&1
 		if [ $((SECONDS - t0)) -ge 1 ]; then
 			rapid=0
 		else

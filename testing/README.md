@@ -225,17 +225,41 @@ iteration, clean dmesg).
 mode, i.e. straight into the driver's `ndo_xdp_xmit` — no second NIC
 needed.  It also only works at all when `NDO_XMIT` is advertised
 (pre-`xdp_features` it fails with EOPNOTSUPP, so this doubles as a T2
-cross-check).
+cross-check).  Note there is no `--pps`/rate-limit option — `udp` mode
+always sends as fast as the live-frame loop and the driver allow.
 
 ```bash
-# functional first: peer counts ~50k pps arriving
-xdp-trafficgen udp $IFACE --dst-mac $PEERMAC --dst-addr fe80::2 --pps 50000
+# functional first: peer counts frames arriving at line rate
+xdp-trafficgen udp $IFACE --dst-mac $PEERMAC --dst-addr fe80::2
 # then the teardown race test:
 scripts/updown_under_load.sh $IFACE $PEERMAC 20
 ```
 
 **Pass:** script PASS; no oops/WARN while the link bounces under
 injection (validates the ENETDOWN guards and ring-teardown quiescing).
+
+**If `xdp-trafficgen` fails to load** with `libbpf: prog
+'tp_xdp_redirect_map_err': failed to find kernel BTF type ID of
+'xdp_redirect_map_err'`: this is a version mismatch between the
+installed `xdp-tools` and the kernel, not a driver bug. Upstream Linux
+removed the `xdp_redirect_map`/`xdp_redirect_map_err` tracepoints in
+2025 (they were dead code, superseded by `xdp_redirect`/
+`xdp_redirect_err`); `xdp-tools` releases up to and including Debian's
+packaged 1.5.4 still probe for the old tracepoint in the `xdp_sample`
+skeleton that `xdp-trafficgen` always loads, so it fails outright on
+any kernel that has dropped it (current Raspberry Pi kernels
+included — confirm with `ls /sys/kernel/tracing/events/xdp/ | grep
+redirect_map`, which comes up empty). `updown_under_load.sh` detects
+this and reports SKIP rather than FAIL. Until a fixed `xdp-tools`
+package is available, run the DEVMAP-based stand-in instead — same
+`ndo_xdp_xmit` path, no BTF/tracepoint dependency:
+
+```bash
+# on the peer, run for the duration of the test:
+PEER# ./frametest tx -i $PEERIF -d $DUTMAC -s 34:1514 -p 50000
+# on the DUT:
+scripts/updown_under_load_selfgen.sh $IFACE 20
+```
 
 ### T9 — Module reload churn ⚠
 
@@ -411,7 +435,7 @@ independent and can run on a separate day (it reconfigures addresses).
 |---|---|---|
 | 9da32de | genet RX sync-for-CPU window | T3 on RPi4 (pre-fix: corruption within minutes) |
 | 8b7e885 | genet TSB, TX lock, unmap, double-free | T5 on RPi4 (pre-fix: 100 % mangled echoes), T8 |
-| 7ee1be2 + per-driver | xdp_features advertisement | T2, T8 (trafficgen needs NDO_XMIT) |
+| 7ee1be2 + per-driver | xdp_features advertisement | T2, T8 (both the trafficgen and selfgen variants need NDO_XMIT) |
 | d469a05 | r8169 sync/max_len/cur_tx barrier/skb=NULL/NULL-page/padding/ENETDOWN/rxq-unreg/len clamp | T3, T5 (runts; XDP-only completions hit the skb=NULL path), T5-concurrency (barrier), T8, T9 |
 | 7998ed7 | e1000e sync/EOP-hoist/jumbo offsets/PS bypass/pad17/DOWN check | T3, T3j (PS bypass + both MTU fences), T5 (runts), T8; the jumbo-cleaner offsets are not reachable on 4K-page hosts — see gaps |
 | 723a687 | macb completion-loop lockup, kick_tx deadlock, sync-for-device, double-free, BQL, len clamp | T5 run 1 (lockup), T5-concurrency (deadlock, probabilistic), T5/T6 (sync-for-device: corrupt echoes), post-T5 ping (BQL) |
