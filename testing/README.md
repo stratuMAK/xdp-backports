@@ -358,17 +358,49 @@ comes back with XDP still in driver mode.
 2. **Physical cable pull:** once per card, under traffic.  Reconnect
    must renegotiate and resume within seconds.
 3. **Speed matrix:** for each of 1000/100/10 (skip 10 where
-   unsupported):
+   unsupported).  Record the starting point first, so the restore at
+   the end is exact:
 
    ```bash
-   ethtool -s $IFACE speed $S duplex full autoneg off
-   sleep 5; ethtool $IFACE | grep -E "Speed|Duplex|Link"
-   # short T3 integrity run at this speed, then:
-   ethtool -s $IFACE autoneg on
+   ethtool $IFACE > /tmp/t12-baseline.txt   # note "Advertised link modes"
    ```
 
-   **Pass:** link establishes at each forced speed, integrity clean,
-   autoneg restores 1000 at the end.
+   **1000BASE-T cannot be forced.**  IEEE 802.3 clause 40 resolves the
+   master/slave roles inside autonegotiation, so gigabit only exists
+   with autoneg *on*; `ethtool -s $IFACE speed 1000 duplex full autoneg
+   off` is not a valid request.  phylib accepts it, `genphy_setup_forced`
+   writes the BMCR bits, and the PHY then links at whatever parallel
+   detection with the (still autonegotiating) partner produces — 10/Half
+   typically, sometimes 100/Full, varying run to run.  That is the
+   expected outcome of an invalid request, **not** a driver failure.
+   Restrict the advertisement instead:
+
+   ```bash
+   ethtool -s $IFACE autoneg on advertise 0x020   # 1000baseT/Full only
+   sleep 5; ethtool $IFACE | grep -E "Speed|Duplex|Link"
+   ```
+
+   For 100 and 10, forcing is valid — but force **both ends
+   identically**.  A forced side facing an autonegotiating side falls
+   back to parallel detect, which always yields half duplex: the
+   duplex mismatch that follows shows up as loss and late collisions in
+   the integrity run and looks like a driver bug.
+
+   ```bash
+   # DUT and PEER, same command on both:
+   ethtool -s $IFACE speed $S duplex full autoneg off
+   sleep 5; ethtool $IFACE | grep -E "Speed|Duplex|Link"
+   # short T3 integrity run at this speed, then restore both ends:
+   ethtool -s $IFACE autoneg on advertise <mask from the baseline>
+   ```
+
+   At 10 Mb/s keep the T3 rate well under the link (`-p 500`); packet
+   loss from overrunning a 10 Mb link is not a finding, corruption is.
+
+   **Pass:** the link comes up at 1000/Full with the restricted
+   advertisement and at each *validly* forced speed, `dmesg` reports the
+   matching `Link is Up - <speed>/<duplex>` each time, integrity clean,
+   and the baseline advertisement restores 1000/Full at the end.
 4. **Optional — kernel `forwarding/ethtool.sh`:** the kernel's
    autoneg/forced-speed combination suite needs *two connected netdevs
    on one host* — usable if you give a PC a second (e.g. USB) NIC cabled
