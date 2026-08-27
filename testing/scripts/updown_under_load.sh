@@ -48,8 +48,10 @@ dmesg_baseline
 # Pre-flight: the generator must survive with the link up, otherwise
 # the whole test would flap an idle link and "pass" vacuously.
 # GNU timeout exits 124 iff the command was still running at the limit.
+# capture stdout *and* stderr: libbpf/xdp-tools log to stderr, but the
+# skip detection below must not depend on that staying true.
 preflight_out=$(timeout 2 xdp-trafficgen udp "$IFACE" --dst-mac "$DSTMAC" \
-	--dst-addr fe80::2 2>&1 >/dev/null)
+	--dst-addr fe80::2 2>&1)
 preflight_rc=$?
 if [ "$preflight_rc" -ne 124 ]; then
 	# xdp-trafficgen's bundled xdp_sample skeleton loads a tp_btf

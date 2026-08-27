@@ -384,6 +384,11 @@ kernel source tree **matching the running kernel** (Debian:
 `apt source linux`, or the rpi kernel git at the right tag):
 
 ```bash
+# csum.py runs a helper binary on BOTH ends and only the source ships
+# with the tree - build it first, or the test dies in scp with
+# 'stat local ".../net/lib/csum": No such file or directory':
+make -C tools/testing/selftests/net/lib
+
 cd tools/testing/selftests/drivers/net
 # authoritative setup doc: README.rst in this directory
 export NETIF=$IFACE
@@ -400,6 +405,27 @@ cd hw
 
 Notes:
 
+* Run the scripts with `sudo -E`, not plain `sudo`: the `NETIF`/`REMOTE_*`
+  exports have to survive into the test, otherwise the harness falls
+  back to `netdevsim` (and then fails on `modprobe netdevsim` if the
+  kernel doesn't ship it) and tests nothing.
+* The peer side must be **root** (`REMOTE_ARGS=root@<peer-ip>`): the
+  remote halves open raw/packet sockets.  Install an SSH key first
+  (`ssh-copy-id root@<peer-ip>`) - every remote step spawns a fresh
+  `ssh`/`scp`, so password auth means dozens of prompts and timeouts.
+* If the SSH control path runs over `$NETIF` itself, skip the tests
+  that reconfigure or down the link (`stats.py::check_down`) or give
+  the peer a second management path.
+* **Expected FAIL on e1000e: `stats.check_pause`** ("driver does not
+  report stats").  The test asks for ethtool *pause statistics*, which
+  the kernel only emits if the driver implements
+  `ethtool_ops.get_pause_stats`; e1000e implements `get_pauseparam` /
+  `set_pauseparam` only (`e1000e/ethtool.c`), upstream included, so
+  the `stats` nest is absent and the assert fails.  Not a backport
+  regression and unrelated to XDP - confirm with the in-tree driver
+  (`modprobe -r e1000e_xdp && modprobe e1000e`), which fails
+  identically.  The qstats SKIPs in the same run have the same root
+  (e1000e has no `netdev_stat_ops`) and are equally expected.
 * `pp_alloc_fail.py` is the highlight: it *deterministically* drives
   the RX refill-failure paths (genet's refill `break`, r8169's
   NULL-page skip) that are otherwise only reachable under real OOM.
