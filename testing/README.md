@@ -225,17 +225,41 @@ iteration, clean dmesg).
 mode, i.e. straight into the driver's `ndo_xdp_xmit` — no second NIC
 needed.  It also only works at all when `NDO_XMIT` is advertised
 (pre-`xdp_features` it fails with EOPNOTSUPP, so this doubles as a T2
-cross-check).
+cross-check).  Note there is no `--pps`/rate-limit option — `udp` mode
+always sends as fast as the live-frame loop and the driver allow.
 
 ```bash
-# functional first: peer counts ~50k pps arriving
-xdp-trafficgen udp $IFACE --dst-mac $PEERMAC --dst-addr fe80::2 --pps 50000
+# functional first: peer counts frames arriving at line rate
+xdp-trafficgen udp $IFACE --dst-mac $PEERMAC --dst-addr fe80::2
 # then the teardown race test:
 scripts/updown_under_load.sh $IFACE $PEERMAC 20
 ```
 
 **Pass:** script PASS; no oops/WARN while the link bounces under
 injection (validates the ENETDOWN guards and ring-teardown quiescing).
+
+**If `xdp-trafficgen` fails to load** with `libbpf: prog
+'tp_xdp_redirect_map_err': failed to find kernel BTF type ID of
+'xdp_redirect_map_err'`: this is a version mismatch between the
+installed `xdp-tools` and the kernel, not a driver bug. Upstream Linux
+removed the `xdp_redirect_map`/`xdp_redirect_map_err` tracepoints in
+2025 (they were dead code, superseded by `xdp_redirect`/
+`xdp_redirect_err`); `xdp-tools` releases up to and including Debian's
+packaged 1.5.4 still probe for the old tracepoint in the `xdp_sample`
+skeleton that `xdp-trafficgen` always loads, so it fails outright on
+any kernel that has dropped it (current Raspberry Pi kernels
+included — confirm with `ls /sys/kernel/tracing/events/xdp/ | grep
+redirect_map`, which comes up empty). `updown_under_load.sh` detects
+this and reports SKIP rather than FAIL. Until a fixed `xdp-tools`
+package is available, run the DEVMAP-based stand-in instead — same
+`ndo_xdp_xmit` path, no BTF/tracepoint dependency:
+
+```bash
+# on the peer, run for the duration of the test:
+PEER# ./frametest tx -i $PEERIF -d $DUTMAC -s 34:1514 -p 50000
+# on the DUT:
+scripts/updown_under_load_selfgen.sh $IFACE 20
+```
 
 ### T9 — Module reload churn ⚠
 
@@ -334,17 +358,49 @@ comes back with XDP still in driver mode.
 2. **Physical cable pull:** once per card, under traffic.  Reconnect
    must renegotiate and resume within seconds.
 3. **Speed matrix:** for each of 1000/100/10 (skip 10 where
-   unsupported):
+   unsupported).  Record the starting point first, so the restore at
+   the end is exact:
 
    ```bash
-   ethtool -s $IFACE speed $S duplex full autoneg off
-   sleep 5; ethtool $IFACE | grep -E "Speed|Duplex|Link"
-   # short T3 integrity run at this speed, then:
-   ethtool -s $IFACE autoneg on
+   ethtool $IFACE > /tmp/t12-baseline.txt   # note "Advertised link modes"
    ```
 
-   **Pass:** link establishes at each forced speed, integrity clean,
-   autoneg restores 1000 at the end.
+   **1000BASE-T cannot be forced.**  IEEE 802.3 clause 40 resolves the
+   master/slave roles inside autonegotiation, so gigabit only exists
+   with autoneg *on*; `ethtool -s $IFACE speed 1000 duplex full autoneg
+   off` is not a valid request.  phylib accepts it, `genphy_setup_forced`
+   writes the BMCR bits, and the PHY then links at whatever parallel
+   detection with the (still autonegotiating) partner produces — 10/Half
+   typically, sometimes 100/Full, varying run to run.  That is the
+   expected outcome of an invalid request, **not** a driver failure.
+   Restrict the advertisement instead:
+
+   ```bash
+   ethtool -s $IFACE autoneg on advertise 0x020   # 1000baseT/Full only
+   sleep 5; ethtool $IFACE | grep -E "Speed|Duplex|Link"
+   ```
+
+   For 100 and 10, forcing is valid — but force **both ends
+   identically**.  A forced side facing an autonegotiating side falls
+   back to parallel detect, which always yields half duplex: the
+   duplex mismatch that follows shows up as loss and late collisions in
+   the integrity run and looks like a driver bug.
+
+   ```bash
+   # DUT and PEER, same command on both:
+   ethtool -s $IFACE speed $S duplex full autoneg off
+   sleep 5; ethtool $IFACE | grep -E "Speed|Duplex|Link"
+   # short T3 integrity run at this speed, then restore both ends:
+   ethtool -s $IFACE autoneg on advertise <mask from the baseline>
+   ```
+
+   At 10 Mb/s keep the T3 rate well under the link (`-p 500`); packet
+   loss from overrunning a 10 Mb link is not a finding, corruption is.
+
+   **Pass:** the link comes up at 1000/Full with the restricted
+   advertisement and at each *validly* forced speed, `dmesg` reports the
+   matching `Link is Up - <speed>/<duplex>` each time, integrity clean,
+   and the baseline advertisement restores 1000/Full at the end.
 4. **Optional — kernel `forwarding/ethtool.sh`:** the kernel's
    autoneg/forced-speed combination suite needs *two connected netdevs
    on one host* — usable if you give a PC a second (e.g. USB) NIC cabled
@@ -360,6 +416,11 @@ kernel source tree **matching the running kernel** (Debian:
 `apt source linux`, or the rpi kernel git at the right tag):
 
 ```bash
+# csum.py runs a helper binary on BOTH ends and only the source ships
+# with the tree - build it first, or the test dies in scp with
+# 'stat local ".../net/lib/csum": No such file or directory':
+make -C tools/testing/selftests/net/lib
+
 cd tools/testing/selftests/drivers/net
 # authoritative setup doc: README.rst in this directory
 export NETIF=$IFACE
@@ -376,6 +437,27 @@ cd hw
 
 Notes:
 
+* Run the scripts with `sudo -E`, not plain `sudo`: the `NETIF`/`REMOTE_*`
+  exports have to survive into the test, otherwise the harness falls
+  back to `netdevsim` (and then fails on `modprobe netdevsim` if the
+  kernel doesn't ship it) and tests nothing.
+* The peer side must be **root** (`REMOTE_ARGS=root@<peer-ip>`): the
+  remote halves open raw/packet sockets.  Install an SSH key first
+  (`ssh-copy-id root@<peer-ip>`) - every remote step spawns a fresh
+  `ssh`/`scp`, so password auth means dozens of prompts and timeouts.
+* If the SSH control path runs over `$NETIF` itself, skip the tests
+  that reconfigure or down the link (`stats.py::check_down`) or give
+  the peer a second management path.
+* **Expected FAIL on e1000e: `stats.check_pause`** ("driver does not
+  report stats").  The test asks for ethtool *pause statistics*, which
+  the kernel only emits if the driver implements
+  `ethtool_ops.get_pause_stats`; e1000e implements `get_pauseparam` /
+  `set_pauseparam` only (`e1000e/ethtool.c`), upstream included, so
+  the `stats` nest is absent and the assert fails.  Not a backport
+  regression and unrelated to XDP - confirm with the in-tree driver
+  (`modprobe -r e1000e_xdp && modprobe e1000e`), which fails
+  identically.  The qstats SKIPs in the same run have the same root
+  (e1000e has no `netdev_stat_ops`) and are equally expected.
 * `pp_alloc_fail.py` is the highlight: it *deterministically* drives
   the RX refill-failure paths (genet's refill `break`, r8169's
   NULL-page skip) that are otherwise only reachable under real OOM.
@@ -411,7 +493,7 @@ independent and can run on a separate day (it reconfigures addresses).
 |---|---|---|
 | 9da32de | genet RX sync-for-CPU window | T3 on RPi4 (pre-fix: corruption within minutes) |
 | 8b7e885 | genet TSB, TX lock, unmap, double-free | T5 on RPi4 (pre-fix: 100 % mangled echoes), T8 |
-| 7ee1be2 + per-driver | xdp_features advertisement | T2, T8 (trafficgen needs NDO_XMIT) |
+| 7ee1be2 + per-driver | xdp_features advertisement | T2, T8 (both the trafficgen and selfgen variants need NDO_XMIT) |
 | d469a05 | r8169 sync/max_len/cur_tx barrier/skb=NULL/NULL-page/padding/ENETDOWN/rxq-unreg/len clamp | T3, T5 (runts; XDP-only completions hit the skb=NULL path), T5-concurrency (barrier), T8, T9 |
 | 7998ed7 | e1000e sync/EOP-hoist/jumbo offsets/PS bypass/pad17/DOWN check | T3, T3j (PS bypass + both MTU fences), T5 (runts), T8; the jumbo-cleaner offsets are not reachable on 4K-page hosts — see gaps |
 | 723a687 | macb completion-loop lockup, kick_tx deadlock, sync-for-device, double-free, BQL, len clamp | T5 run 1 (lockup), T5-concurrency (deadlock, probabilistic), T5/T6 (sync-for-device: corrupt echoes), post-T5 ping (BQL) |

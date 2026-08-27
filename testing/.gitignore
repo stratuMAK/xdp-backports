@@ -1,3 +1,4 @@
 frametest
 xsk_echo
+redirect_self
 bpf/*.o
